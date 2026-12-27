@@ -436,7 +436,8 @@ impl App {
         } else {
             3000
         };
-        if self.health_ms != interval
+        if !self.window.is_null()
+            && self.health_ms != interval
             && unsafe { SetTimer(self.window, HEALTH, interval, None) } != 0
         {
             self.health_ms = interval;
@@ -615,6 +616,10 @@ impl App {
             self.pending = None;
         }
         self.read_parameters();
+        self.apply_auto_output();
+        self.repaint();
+    }
+    fn apply_auto_output(&mut self) {
         if self.pending.is_none() {
             let desired = model::choose(
                 self.requested,
@@ -634,7 +639,6 @@ impl App {
                 self.status = "Neither preferred output is available".into();
             }
         }
-        self.repaint();
     }
     fn switch(&mut self, i: usize, manual: bool) {
         if self.pending.is_some() || self.profile_restore.is_some() {
@@ -767,7 +771,9 @@ impl App {
             self.settings.profiles.insert(id.clone(), values);
             self.profile_dirty = true;
             unsafe {
-                SetTimer(self.window, PROFILE_SAVE, 450, None);
+                if !self.window.is_null() {
+                    SetTimer(self.window, PROFILE_SAVE, 450, None);
+                }
             }
         }
     }
@@ -787,11 +793,12 @@ impl App {
                 self.invalidate(FOOTER);
             }
             self.audio_flight = None;
-            if self.profile_restore.take().is_some() {
-                if confirmed {
+            if let Some(pair) = self.profile_restore.take() {
+                if confirmed && self.volume == pair[0] && self.spotify_volume == Some(pair[1]) {
                     self.remember_profile();
                 }
                 self.repaint();
+                self.apply_auto_output();
             }
         }
         self.flush_audio();
@@ -841,7 +848,9 @@ impl App {
         if !change.empty() {
             self.audio_flight = Some((change, Instant::now()));
             unsafe {
-                SetTimer(self.window, VOLUME_TIMER, 35, None);
+                if !self.window.is_null() {
+                    SetTimer(self.window, VOLUME_TIMER, 35, None);
+                }
             }
         }
     }
@@ -1595,12 +1604,14 @@ impl App {
                 }
                 12 | 13 => {
                     let volume = &mut self.settings.defaults[i - 12];
-                    *volume = if x >= area.0 + area.2 - 60 {
-                        (*volume + 5).min(100)
-                    } else {
-                        volume.saturating_sub(5)
-                    };
-                    self.save();
+                    if x >= area.0 + 282 {
+                        *volume = if x >= area.0 + 335 {
+                            (*volume + 5).min(100)
+                        } else {
+                            volume.saturating_sub(5)
+                        };
+                        self.save();
+                    }
                 }
                 14 => {
                     self.settings.fixed_blue = !self.settings.fixed_blue;
@@ -1670,7 +1681,7 @@ impl Palette {
             BLUE
         };
         let dark = if system {
-            mix(base, 0xffffff, 1, 4)
+            mix(base, 0xffffff, 2, 5)
         } else {
             base
         };
@@ -1738,6 +1749,14 @@ impl Canvas {
             mix(face, mix(CARD, self.palette.base, 1, 3), phase, 6),
             mix(edge, self.palette.text, phase, 6),
         );
+        if active {
+            let width = w - 26;
+            for (i, color) in self.palette.bands.into_iter().enumerate() {
+                let start = i as i32 * width / 16;
+                let end = (i as i32 + 1) * width / 16;
+                self.fill(x + 13 + start, y + h - 6 - inset, end - start, 2, color);
+            }
+        }
     }
     fn action(&self, app: &App, area: Area, title: &str, active: bool, enabled: bool) {
         self.panel(app, area, active, enabled);
@@ -1916,6 +1935,19 @@ fn draw_main(c: &Canvas, a: &App) {
                 c.text(x + 202, y, 180, h, "Checking…", 13, SUB, false);
             } else if let Some(on) = state {
                 c.toggle(x + 335, y + 13, on);
+            } else if matches!(i, 12 | 13) {
+                c.text(
+                    x + 202,
+                    y,
+                    70,
+                    h,
+                    &format!("{}%", a.settings.defaults[i - 12]),
+                    14,
+                    c.palette.text,
+                    true,
+                );
+                c.text(x + 294, y, 39, h, "−", 19, FG, true);
+                c.text(x + 347, y, 39, h, "+", 19, FG, true);
             } else if i == 7 {
                 c.text(
                     x + 203,
@@ -1936,7 +1968,6 @@ fn draw_main(c: &Canvas, a: &App) {
                     5 => format!("{}%", a.settings.step),
                     6 => format!("Hardware input {}", a.settings.mic_strip + 1),
                     10 => "Refresh task status".into(),
-                    12 | 13 => format!("{}%      −      +", a.settings.defaults[i - 12]),
                     11 => ["Bottom right", "Bottom left", "Top right", "Top left"]
                         [a.settings.overlay_position as usize]
                         .into(),
@@ -2249,7 +2280,8 @@ unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
                         c.fill(WAVE.0, WAVE.1, WAVE.2, WAVE.3, CARD);
                         c.waveform(
                             WAVE,
-                            if a.a1_known { a.volume } else { 0 },
+                            a.profile_restore
+                                .map_or(if a.a1_known { a.volume } else { 0 }, |pair| pair[0]),
                             a.muted,
                             a.cursor_wave
                                 .filter(|_| a.dragging.or(a.hovered) == Some(WAVE)),
@@ -2879,6 +2911,59 @@ mod tests {
             drop(app);
             DestroyWindow(window);
         }
+    }
+
+    #[test]
+    fn output_profiles_ignore_stale_gains_during_switch() {
+        use crate::remote::test_api;
+        let mut settings = Settings::default();
+        let devices = [
+            Device {
+                id: "headphones".into(),
+                name: "Headphones".into(),
+            },
+            Device {
+                id: "speakers".into(),
+                name: "Speakers".into(),
+            },
+        ];
+        settings.devices = devices.clone().map(Some);
+        settings.profiles.insert("headphones".into(), [70, 60]);
+        settings.profiles.insert("speakers".into(), [30, 40]);
+        let mut app = App::new(
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            false,
+            settings,
+            AudioStartup {
+                remote: Some(test_api::remote()),
+                status: String::new(),
+                launch_at: None,
+            },
+        );
+        app.connected = true;
+        app.available = [true; 2];
+        app.list = devices.to_vec();
+        test_api::confirm(model::percent_to_gain(70), false);
+        test_api::confirm_output("Headphones", model::percent_to_gain(60));
+        app.read_parameters();
+        test_api::confirm(model::percent_to_gain(65), false);
+        app.switch(1, true);
+        assert_eq!(app.settings.profiles["headphones"], [65, 60]);
+        assert_eq!(test_api::sent(), Some((false, model::percent_to_gain(30))));
+        test_api::confirm_output("Speakers", model::percent_to_gain(60));
+        app.read_parameters();
+        assert_eq!(app.profile_restore, Some([30, 40]));
+        assert_eq!(test_api::spotify_sent(), Some(model::percent_to_gain(40)));
+        app.audio_tick();
+        assert_eq!(app.settings.profiles["speakers"], [30, 40]);
+        assert_eq!(app.settings.profiles["headphones"], [65, 60]);
+        test_api::confirm(model::percent_to_gain(30), false);
+        test_api::confirm_output("Speakers", model::percent_to_gain(40));
+        app.audio_tick();
+        assert!(app.profile_restore.is_none());
+        app.profile_dirty = false;
     }
 
     #[test]

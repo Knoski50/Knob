@@ -285,16 +285,27 @@ pub(crate) mod test_api {
 
     thread_local! {
         static A1: Cell<(f32, f32)> = const { Cell::new((0., 0.)) };
+        static SPOTIFY: Cell<f32> = const { Cell::new(0.) };
+        static OUTPUT: Cell<&'static str> = const { Cell::new("") };
+        static SPOTIFY_SENT: Cell<Option<f32>> = const { Cell::new(None) };
         static SENT: Cell<Option<(bool, f32)>> = const { Cell::new(None) };
     }
     pub fn confirm(gain: f32, mute: bool) {
         A1.set((gain, f32::from(u8::from(mute))));
+    }
+    pub fn confirm_output(name: &'static str, spotify: f32) {
+        OUTPUT.set(name);
+        SPOTIFY.set(spotify);
+    }
+    pub fn spotify_sent() -> Option<f32> {
+        SPOTIFY_SENT.get()
     }
     pub fn sent() -> Option<(bool, f32)> {
         SENT.get()
     }
     pub fn remote() -> Remote {
         SENT.set(None);
+        SPOTIFY_SENT.set(None);
         unsafe extern "system" fn ok() -> i32 {
             0
         }
@@ -310,6 +321,7 @@ pub(crate) mod test_api {
             *value = match CStr::from_ptr(key).to_bytes() {
                 b"Bus[0].Gain" => gain,
                 b"Bus[0].Mute" => mute,
+                b"Strip[2].Gain" => SPOTIFY.get(),
                 _ => return -3,
             };
             0
@@ -318,16 +330,29 @@ pub(crate) mod test_api {
             let mute = match CStr::from_ptr(key).to_bytes() {
                 b"Bus[0].Gain" => false,
                 b"Bus[0].Mute" => true,
+                b"Strip[2].Gain" => {
+                    SPOTIFY_SENT.set(Some(value));
+                    return 0;
+                }
                 _ => return -3,
             };
             SENT.set(Some((mute, value)));
             0
         }
-        unsafe extern "system" fn get_string(_: *const i8, _: *mut u16) -> i32 {
-            -3
+        unsafe extern "system" fn get_string(key: *const i8, value: *mut u16) -> i32 {
+            if CStr::from_ptr(key).to_bytes() != b"Bus[0].device.name" {
+                return -3;
+            }
+            let name = wide(OUTPUT.get());
+            std::ptr::copy_nonoverlapping(name.as_ptr(), value, name.len());
+            0
         }
-        unsafe extern "system" fn set_string(_: *const i8, _: *const u16) -> i32 {
-            -3
+        unsafe extern "system" fn set_string(key: *const i8, _: *const u16) -> i32 {
+            if CStr::from_ptr(key).to_bytes() == b"Bus[0].device.wdm" {
+                0
+            } else {
+                -3
+            }
         }
         unsafe extern "system" fn desc(_: i32, _: *mut i32, _: *mut u16, _: *mut u16) -> i32 {
             -3
