@@ -7,13 +7,21 @@ try {
     $mode = $env:KNOB_STARTUP_MODE
     $exe = $env:KNOB_STARTUP_EXE
     $installed = Join-Path $env:LOCALAPPDATA 'Knob\knob.exe'
-    $tasks = Get-ScheduledTask -TaskPath '\'
+    $tasks = Get-ScheduledTask | Where-Object TaskPath -eq '\'
     $task = $tasks | Where-Object TaskName -eq $taskName
     $legacyTask = $tasks | Where-Object {
-        $_.TaskName -eq 'Knob Audio Startup' -and
-        $_.Principal.UserId -in @($identity.Name, $sid) -and
-        $_.Actions.Count -eq 1 -and $_.Actions[0].Execute -in @($exe, $installed) -and
-        $_.Actions[0].Arguments -eq '--background'
+        if ($_.TaskName -ne 'Knob Audio Startup' -or @($_.Actions).Count -ne 1) { return $false }
+        $action = $_.Actions[0]
+        if ($action.Execute.Trim('"') -notin @($exe, $installed) -or $action.Arguments -ne '--background') { return $false }
+
+        # Task Scheduler can return either an account name or a SID.
+        $owner = $_.Principal.UserId
+        if ($owner -in @($identity.Name, $sid, [Environment]::UserName)) { return $true }
+        try {
+            return ([Security.Principal.NTAccount]::new($owner).Translate([Security.Principal.SecurityIdentifier])).Value -eq $sid
+        } catch [Security.Principal.IdentityNotMappedException] {
+            return $false
+        }
     }
 
     $shortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'Knob.lnk'

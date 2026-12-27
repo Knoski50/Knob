@@ -48,7 +48,12 @@ jobs:
 
           $setup = Start-Process 'target/installer/Knob-Setup-Windows-x64.exe' -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup' -Wait -PassThru
           if ($setup.ExitCode -ne 0 -or !(Test-Path "$app/knob.exe") -or (Test-Path $startup)) { throw 'Installation or startup shortcut migration failed' }
-          if (Get-ScheduledTask -TaskName 'Knob Audio Startup' -ErrorAction SilentlyContinue) { throw 'Legacy startup task was retained' }
+          $legacy = Get-ScheduledTask -TaskName 'Knob Audio Startup' -ErrorAction SilentlyContinue
+          if ($legacy) {
+            $legacy.Principal | Format-List UserId,LogonType | Out-Host
+            $legacy.Actions | Format-List Execute,Arguments | Out-Host
+            throw 'Legacy startup task was retained'
+          }
           $task = Get-ScheduledTask -TaskName $taskName
           if (@($task.Triggers).Count -ne 1 -or $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger') { throw 'Incorrect startup trigger' }
           if ($task.Triggers[0].Delay -and [Xml.XmlConvert]::ToTimeSpan($task.Triggers[0].Delay) -ne [TimeSpan]::Zero) { throw 'Startup trigger has a delay' }
