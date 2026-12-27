@@ -133,6 +133,7 @@ struct App {
     profile_id: Option<String>,
     profile_dirty: bool,
     profile_restore: Option<[u32; 2]>,
+    boost_switch: Option<(usize, Instant)>,
     palette: Palette,
     wheel_delta: i32,
     overlay_label: String,
@@ -202,6 +203,7 @@ impl App {
             profile_id: None,
             profile_dirty: false,
             profile_restore: None,
+            boost_switch: None,
             palette,
             wheel_delta: 0,
             overlay_label: String::new(),
@@ -331,6 +333,7 @@ impl App {
                 self.spotify_volume = None;
                 self.profile_id = None;
                 self.profile_restore = None;
+                self.boost_switch = None;
                 self.audio_queue = AudioChange::default();
                 self.audio_flight = None;
                 unsafe {
@@ -557,11 +560,20 @@ impl App {
                 self.audio_queue = AudioChange::default();
                 self.audio_flight = None;
                 self.profile_restore = self.profile_id.as_ref().map(|id| {
-                    self.settings
+                    let [master, spotify] = self
+                        .settings
                         .profiles
                         .get(id)
                         .copied()
-                        .unwrap_or(self.settings.defaults)
+                        .unwrap_or(self.settings.defaults);
+                    [
+                        master.min(if self.active == Some(0) {
+                            model::MASTER_BOOST_MAX
+                        } else {
+                            100
+                        }),
+                        spotify,
+                    ]
                 });
                 if let Some([master, spotify]) = self.profile_restore {
                     self.audio_queue.volume = Some(master);
@@ -641,9 +653,12 @@ impl App {
         }
     }
     fn switch(&mut self, i: usize, manual: bool) {
-        if self.pending.is_some() || self.profile_restore.is_some() {
+        if self.pending.is_some() || self.profile_restore.is_some() || self.boost_switch.is_some() {
             return;
         }
+        self.switch_output(i, manual, false);
+    }
+    fn switch_output(&mut self, i: usize, manual: bool, attenuated: bool) {
         if !self.connected || !self.available[i] {
             self.status = "Selected device is unavailable".into();
             self.repaint();
@@ -665,24 +680,53 @@ impl App {
             return;
         }
         let name = device.name.clone();
-        let target = self
+        let mut target = self
             .settings
             .profiles
             .get(&device.id)
             .copied()
             .unwrap_or(self.settings.defaults);
-        self.read_a1(true);
-        self.remember_profile();
+        if i != 0 {
+            target[0] = target[0].min(100);
+        }
+        if !attenuated {
+            self.read_a1(true);
+            self.remember_profile();
+        }
+        let boosting = self.volume > 100
+            || self
+                .audio_flight
+                .is_some_and(|(change, _)| change.volume.is_some_and(|volume| volume > 100));
         let in_flight = self.audio_flight.is_some();
         self.audio_queue = AudioChange::default();
         self.audio_flight = None;
         let remote = self.remote.as_ref().unwrap();
         let lower = self.a1_known && (target[0] < self.volume || in_flight);
-        if lower {
-            remote.set(
+        if lower
+            && !remote.set(
                 "Bus[0].Gain",
-                model::percent_to_gain(target[0].min(self.volume)),
-            );
+                model::master_to_gain(target[0].min(self.volume).min(if i != 0 && boosting {
+                    99
+                } else {
+                    model::MASTER_BOOST_MAX
+                })),
+            )
+        {
+            self.failed = Some(i);
+            self.status = "Could not lower A1 gain before switching".into();
+            self.repaint();
+            return;
+        }
+        if i != 0 && !attenuated && boosting {
+            self.boost_switch = Some((i, Instant::now()));
+            self.status = "Reducing A1 gain before switching…".into();
+            if !self.window.is_null() {
+                unsafe {
+                    SetTimer(self.window, VOLUME_TIMER, 35, None);
+                }
+            }
+            self.repaint();
+            return;
         }
         if remote.set_output(&name) {
             self.profile_id = None;
@@ -691,7 +735,7 @@ impl App {
             self.schedule_health();
         } else {
             if lower {
-                remote.set("Bus[0].Gain", model::percent_to_gain(self.volume));
+                remote.set("Bus[0].Gain", model::master_to_gain(self.volume));
             }
             self.failed = Some(i);
             self.status = "Banana rejected the output selection".into();
@@ -720,7 +764,7 @@ impl App {
         else {
             return;
         };
-        let volume = model::gain_to_percent(gain);
+        let volume = model::gain_to_master(gain);
         let muted = mute >= 0.5;
         let first = !self.a1_known;
         let changed = self.a1_known && (self.volume != volume || self.muted != muted);
@@ -738,6 +782,7 @@ impl App {
         }
         if self.pending.is_none()
             && self.profile_restore.is_none()
+            && self.boost_switch.is_none()
             && (first || changed || spotify_changed)
         {
             self.remember_profile();
@@ -766,7 +811,12 @@ impl App {
         {
             return;
         }
-        let values = [self.volume, spotify];
+        let master = if self.active == Some(0) {
+            self.volume
+        } else {
+            self.volume.min(100)
+        };
+        let values = [master, spotify];
         if self.settings.profiles.get(id) != Some(&values) {
             self.settings.profiles.insert(id.clone(), values);
             self.profile_dirty = true;
@@ -779,6 +829,20 @@ impl App {
     }
     fn audio_tick(&mut self) {
         self.read_a1(true);
+        if let Some((target, since)) = self.boost_switch {
+            if since.elapsed() < Duration::from_millis(700) && self.volume >= 100 {
+                // Wait for a readback below unity so rounding cannot hide positive gain.
+                return;
+            }
+            self.boost_switch = None;
+            if self.volume < 100 {
+                self.switch_output(target, false, true);
+            } else {
+                self.failed = Some(target);
+                self.status = "Banana did not confirm safe A1 gain for the switch".into();
+                self.repaint();
+            }
+        }
         if let Some((change, since)) = self.audio_flight {
             let confirmed = change.volume.is_none_or(|v| v == self.volume)
                 && change.mute.is_none_or(|m| m == self.muted)
@@ -809,7 +873,7 @@ impl App {
         }
     }
     fn flush_audio(&mut self) {
-        if self.audio_flight.is_some() || self.pending.is_some() {
+        if self.audio_flight.is_some() || self.pending.is_some() || self.boost_switch.is_some() {
             return;
         }
         let Some(remote) = self.remote.as_ref() else {
@@ -818,9 +882,15 @@ impl App {
         let mut change = std::mem::take(&mut self.audio_queue);
         let mut rejected = false;
         if let Some(volume) = change.volume {
+            let volume = if volume > 100 && !self.primary_matches_remote(remote) {
+                100
+            } else {
+                volume
+            };
+            change.volume = Some(volume);
             if volume == self.volume {
                 change.volume = None;
-            } else if !remote.set("Bus[0].Gain", model::percent_to_gain(volume)) {
+            } else if !remote.set("Bus[0].Gain", model::master_to_gain(volume)) {
                 change.volume = None;
                 rejected = true;
             }
@@ -854,13 +924,33 @@ impl App {
             }
         }
     }
+    fn primary_boost(&self) -> bool {
+        self.connected
+            && self.boost_switch.is_none()
+            && self.active == Some(0)
+            && self.pending.is_none()
+            && self.settings.devices[0]
+                .as_ref()
+                .is_some_and(|d| Some(&d.id) == self.profile_id.as_ref())
+    }
+    fn primary_matches_remote(&self, remote: &Remote) -> bool {
+        self.primary_boost()
+            && self.settings.devices[0]
+                .as_ref()
+                .is_some_and(|device| remote.output_name().as_deref() == Some(device.name.as_str()))
+    }
     fn set_volume(&mut self, percent: u32) {
         if self.connected
             && self.a1_known
             && self.pending.is_none()
             && self.profile_restore.is_none()
+            && self.boost_switch.is_none()
         {
-            self.audio_queue.volume = Some(percent);
+            self.audio_queue.volume = Some(percent.min(if self.primary_boost() {
+                model::MASTER_BOOST_MAX
+            } else {
+                100
+            }));
             self.flush_audio();
         }
     }
@@ -876,7 +966,14 @@ impl App {
             .volume
             .or_else(|| self.audio_flight.and_then(|(change, _)| change.volume))
             .unwrap_or(self.volume);
-        self.set_volume((base as i32 + steps * self.settings.step as i32).clamp(0, 100) as u32);
+        let increment = if base >= 100 && self.primary_boost() {
+            1
+        } else {
+            self.settings.step as i32
+        };
+        let level =
+            (base as i32 + steps * increment).clamp(0, model::MASTER_BOOST_MAX as i32) as u32;
+        self.set_volume(if base < 100 { level.min(100) } else { level });
     }
     fn media_key(&mut self, key: u32) {
         match key {
@@ -1275,7 +1372,7 @@ impl Canvas {
                         DEFAULT_CHARSET as u32,
                         OUT_DEFAULT_PRECIS as u32,
                         CLIP_DEFAULT_PRECIS as u32,
-                        CLEARTYPE_QUALITY as u32,
+                        ANTIALIASED_QUALITY as u32,
                         DEFAULT_PITCH as u32,
                         wide("Segoe UI").as_ptr(),
                     )
@@ -1644,7 +1741,7 @@ impl App {
         let area = self.dragging.unwrap_or(WAVE);
         let percent = model::waveform_percent(x, area.0, area.2);
         if area == WAVE {
-            self.set_volume(percent);
+            self.set_volume(model::master_from_waveform(percent, self.primary_boost()));
         } else if self.connected
             && self.spotify_volume.is_some()
             && self.pending.is_none()
@@ -1778,7 +1875,33 @@ impl Canvas {
             true,
         );
     }
+    fn master_waveform(
+        &self,
+        area: Area,
+        level: u32,
+        muted: bool,
+        cursor: Option<i32>,
+        boost: bool,
+    ) {
+        self.draw_waveform(
+            area,
+            model::master_waveform_fill(level, boost),
+            muted,
+            cursor,
+            boost,
+        );
+    }
     fn waveform(&self, area: Area, volume: u32, muted: bool, cursor: Option<i32>) {
+        self.draw_waveform(area, volume, muted, cursor, false);
+    }
+    fn draw_waveform(
+        &self,
+        area: Area,
+        volume: u32,
+        muted: bool,
+        cursor: Option<i32>,
+        boost: bool,
+    ) {
         const BARS: usize = 96;
         const HEIGHTS: [i32; BARS] = wave_heights();
         let Area(x, y, w, h) = area;
@@ -1793,7 +1916,14 @@ impl Canvas {
             let inactive = if muted { 0x273141 } else { 0x28384e };
             let lit = !muted && (left + 1) * 100 < volume as i32 * w;
             let hover = cursor.is_some_and(|p| (left - p).abs() <= w / 30);
-            let color = if lit {
+            let red_zone = boost && left * 100 >= model::BOOST_START as i32 * w;
+            let color = if red_zone {
+                if lit {
+                    0xff5368
+                } else {
+                    0x50272f
+                }
+            } else if lit {
                 self.palette.bands[band as usize]
             } else {
                 inactive
@@ -1920,7 +2050,28 @@ fn draw_main(c: &Canvas, a: &App) {
             let area = setting_row(i);
             let Area(x, y, _, h) = area;
             c.panel(a, area, false, true);
-            c.text(x + 13, y, 185, h, label, 14, FG, true);
+            if i < 2 {
+                c.text(x + 13, y + 2, 370, 18, label, 12, SUB, true);
+                let name = a.settings.devices[i]
+                    .as_ref()
+                    .map_or("Choose device…", |d| d.name.as_str());
+                c.text(x + 13, y + 19, 369, 24, name, 14, c.palette.text, true);
+                continue;
+            }
+            c.text(
+                x + 13,
+                y,
+                if matches!(i, 2 | 3 | 4 | 8 | 9 | 10 | 14) {
+                    310
+                } else {
+                    185
+                },
+                h,
+                label,
+                14,
+                FG,
+                true,
+            );
             let state = match i {
                 2 => Some(a.settings.auto),
                 3 => Some(a.settings.restore),
@@ -2032,13 +2183,11 @@ fn draw_main(c: &Canvas, a: &App) {
             SUB,
             false,
         );
-        let percent = if let Some(pair) = a.profile_restore {
-            format!("{}%", pair[0])
-        } else if a.a1_known {
-            format!("{}%", a.volume)
-        } else {
-            "—".into()
-        };
+        let level = a
+            .profile_restore
+            .map(|pair| pair[0])
+            .or(a.a1_known.then_some(a.volume));
+        let percent = level.map_or("—".into(), master_label);
         c.text(
             568,
             213,
@@ -2046,7 +2195,13 @@ fn draw_main(c: &Canvas, a: &App) {
             54,
             &percent,
             37,
-            if a.muted { SUB } else { c.palette.text },
+            if a.muted {
+                SUB
+            } else if level.is_some_and(|v| v > 100) {
+                RED
+            } else {
+                c.palette.text
+            },
             true,
         );
         c.action(
@@ -2056,13 +2211,14 @@ fn draw_main(c: &Canvas, a: &App) {
             a.muted,
             a.connected && a.a1_known,
         );
-        c.waveform(
+        c.master_waveform(
             WAVE,
             a.profile_restore
                 .map_or(if a.a1_known { a.volume } else { 0 }, |pair| pair[0]),
             a.muted,
             a.cursor_wave
                 .filter(|_| a.dragging.or(a.hovered) == Some(WAVE)),
+            a.primary_boost(),
         );
         c.rounded(28, 397, 395, 182, 16, CARD, BORDER);
         c.rounded(437, 397, 395, 182, 16, CARD, BORDER);
@@ -2134,6 +2290,13 @@ fn draw_main(c: &Canvas, a: &App) {
     c.text(48, 593, 782, 28, &a.status, 12, SUB, false);
 }
 
+fn master_label(level: u32) -> String {
+    if level > 100 {
+        format!("+{} dB", level - 100)
+    } else {
+        format!("{level}%")
+    }
+}
 fn draw_overlay(c: &Canvas, a: &App) {
     c.fill(0, 0, OVERLAY_W, OVERLAY_H, BG);
     c.rounded(
@@ -2166,16 +2329,28 @@ fn draw_overlay(c: &Canvas, a: &App) {
         true,
     );
     c.text(
-        244,
+        216,
         5,
-        83,
+        110,
         44,
-        &format!("{}%", a.volume),
-        29,
-        if a.muted { SUB } else { c.palette.text },
+        &master_label(a.volume),
+        26,
+        if a.muted {
+            SUB
+        } else if a.volume > 100 {
+            RED
+        } else {
+            c.palette.text
+        },
         true,
     );
-    c.waveform(Area(18, 47, 300, 48), a.volume, a.muted, None);
+    c.master_waveform(
+        Area(18, 47, 300, 48),
+        a.volume,
+        a.muted,
+        None,
+        a.primary_boost(),
+    );
 }
 
 struct Surface {
@@ -2278,13 +2453,14 @@ unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
                         && dirty.bottom <= wave.bottom + 1
                     {
                         c.fill(WAVE.0, WAVE.1, WAVE.2, WAVE.3, CARD);
-                        c.waveform(
+                        c.master_waveform(
                             WAVE,
                             a.profile_restore
                                 .map_or(if a.a1_known { a.volume } else { 0 }, |pair| pair[0]),
                             a.muted,
                             a.cursor_wave
                                 .filter(|_| a.dragging.or(a.hovered) == Some(WAVE)),
+                            a.primary_boost(),
                         );
                     } else {
                         let brush = GDI.with(|g| {
@@ -2928,7 +3104,7 @@ mod tests {
             },
         ];
         settings.devices = devices.clone().map(Some);
-        settings.profiles.insert("headphones".into(), [70, 60]);
+        settings.profiles.insert("headphones".into(), [112, 60]);
         settings.profiles.insert("speakers".into(), [30, 40]);
         let mut app = App::new(
             null_mut(),
@@ -2945,20 +3121,28 @@ mod tests {
         app.connected = true;
         app.available = [true; 2];
         app.list = devices.to_vec();
-        test_api::confirm(model::percent_to_gain(70), false);
+        test_api::confirm(12., false);
         test_api::confirm_output("Headphones", model::percent_to_gain(60));
         app.read_parameters();
-        test_api::confirm(model::percent_to_gain(65), false);
+        test_api::confirm(10., false);
         app.switch(1, true);
-        assert_eq!(app.settings.profiles["headphones"], [65, 60]);
+        assert_eq!(app.settings.profiles["headphones"], [110, 60]);
         assert_eq!(test_api::sent(), Some((false, model::percent_to_gain(30))));
+        assert!(app.pending.is_none());
+        assert!(app.boost_switch.is_some());
+        app.audio_tick();
+        assert!(app.pending.is_none());
+        test_api::confirm(model::percent_to_gain(30), false);
+        app.audio_tick();
+        assert!(app.boost_switch.is_none());
+        assert_eq!(app.pending.map(|(target, _)| target), Some(1));
         test_api::confirm_output("Speakers", model::percent_to_gain(60));
         app.read_parameters();
         assert_eq!(app.profile_restore, Some([30, 40]));
         assert_eq!(test_api::spotify_sent(), Some(model::percent_to_gain(40)));
         app.audio_tick();
         assert_eq!(app.settings.profiles["speakers"], [30, 40]);
-        assert_eq!(app.settings.profiles["headphones"], [65, 60]);
+        assert_eq!(app.settings.profiles["headphones"], [110, 60]);
         test_api::confirm(model::percent_to_gain(30), false);
         test_api::confirm_output("Speakers", model::percent_to_gain(40));
         app.audio_tick();

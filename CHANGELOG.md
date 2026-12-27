@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Added a red A1 boost range up to +12 dB for the primary output.
+- Improved Settings text rendering and gave device names their own line.
+
 ## 0.3.0
 
 - Added Spotify gain on hardware input 3, with a dedicated waveform and independent B2 routing.

@@ -105,7 +105,7 @@ fn decode(s: &str) -> Option<String> {
 fn parse_volumes(value: &str) -> Option<[u32; 2]> {
     let (master, spotify) = value.split_once(',')?;
     Some([
-        master.parse::<u32>().ok()?.min(100),
+        master.parse::<u32>().ok()?.min(MASTER_BOOST_MAX),
         spotify.parse::<u32>().ok()?.min(100),
     ])
 }
@@ -133,7 +133,7 @@ impl Settings {
                     }
                     "volume_defaults" => {
                         if let Some(pair) = parse_volumes(value) {
-                            s.defaults = pair;
+                            s.defaults = [pair[0].min(100), pair[1]];
                         }
                     }
                     "fixed_blue" => s.fixed_blue = value == "1",
@@ -262,6 +262,49 @@ pub fn percent_to_gain(percent: u32) -> f32 {
         (20. * (percent.min(100) as f32 / 100.).log10()).clamp(-60., 0.)
     }
 }
+// Normal master levels are amplitude percentages. The twelve values above
+// unity represent +1 through +12 dB, and are displayed in dB.
+pub const MASTER_BOOST_MAX: u32 = 112;
+pub const BOOST_START: u32 = 80;
+
+pub fn master_to_gain(level: u32) -> f32 {
+    if level > 100 {
+        (level.min(MASTER_BOOST_MAX) - 100) as f32
+    } else {
+        percent_to_gain(level)
+    }
+}
+
+pub fn gain_to_master(gain: f32) -> u32 {
+    if gain.is_finite() && gain > 0.0 {
+        100 + gain.round().clamp(0., 12.) as u32
+    } else {
+        gain_to_percent(gain)
+    }
+}
+
+pub fn master_from_waveform(percent: u32, boost: bool) -> u32 {
+    if !boost {
+        return percent.min(100);
+    }
+    if percent <= BOOST_START {
+        (percent * 100 + BOOST_START / 2) / BOOST_START
+    } else {
+        100 + ((percent.min(100) - BOOST_START) * 12 + 10) / 20
+    }
+}
+
+pub fn master_waveform_fill(level: u32, boost: bool) -> u32 {
+    if !boost {
+        return level.min(100);
+    }
+    if level <= 100 {
+        (level * BOOST_START + 50) / 100
+    } else {
+        BOOST_START + ((level.min(MASTER_BOOST_MAX) - 100) * 20 + 6) / 12
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,10 +341,21 @@ mod tests {
     #[test]
     fn profile_values_are_independent_and_bounded() {
         assert_eq!(parse_volumes("35,72"), Some([35, 72]));
-        assert_eq!(parse_volumes("123,0"), Some([100, 0]));
+        assert_eq!(parse_volumes("123,0"), Some([MASTER_BOOST_MAX, 0]));
         assert_eq!(parse_volumes("35,"), None);
         let id = "{0.0.0.00000000}.{device}";
         assert_eq!(decode(&encode(id)).as_deref(), Some(id));
+    }
+    #[test]
+    fn primary_boost_has_a_unity_boundary_and_twelve_db_ceiling() {
+        assert_eq!(master_from_waveform(80, true), 100);
+        assert_eq!(master_from_waveform(100, true), MASTER_BOOST_MAX);
+        assert_eq!(master_from_waveform(100, false), 100);
+        assert_eq!(master_waveform_fill(100, true), 80);
+        assert_eq!(master_waveform_fill(MASTER_BOOST_MAX, true), 100);
+        assert_eq!(master_to_gain(MASTER_BOOST_MAX), 12.);
+        assert_eq!(gain_to_master(12.), MASTER_BOOST_MAX);
+        assert_eq!(percent_to_gain(MASTER_BOOST_MAX), 0.);
     }
     #[test]
     fn gains() {

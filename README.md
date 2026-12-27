@@ -17,7 +17,7 @@ Knob is a native Windows 10/11 x64 controller for Voicemeeter Banana. It uses VB
 
 ## Volume profiles and colour
 
-The Spotify waveform controls hardware input 3 (VB-CABLE). Master volume controls A1. When switching outputs, Knob restores both volumes by device ID. Set first-use defaults in Settings. Spotify input gain also affects the shared B2 mix when that input is routed to B2.
+The Spotify waveform controls hardware input 3 (VB-CABLE). Master volume controls A1. The primary output has a red boost range up to +12 dB beyond 100% (0 dB). When switching outputs, Knob restores both volumes by device ID. Set first-use defaults in Settings. Spotify input gain also affects the shared B2 mix when that input is routed to B2.
 
 Knob follows the Windows accent colour. Enable **Fixed electric blue** in Settings to keep the blue palette.
 
