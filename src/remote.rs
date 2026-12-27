@@ -1,0 +1,231 @@
+use crate::model::Device;
+use std::{
+    ffi::{CString, OsStr},
+    mem::transmute,
+    os::windows::ffi::OsStrExt,
+    path::PathBuf,
+};
+use windows_sys::Win32::{
+    Foundation::{FreeLibrary, HMODULE},
+    System::{
+        LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        },
+        Registry::{
+            RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
+            RRF_SUBKEY_WOW6464KEY,
+        },
+    },
+};
+
+pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+fn from_wide(data: &[u16]) -> String {
+    String::from_utf16_lossy(&data[..data.iter().position(|x| *x == 0).unwrap_or(data.len())])
+}
+type NoArg = unsafe extern "system" fn() -> i32;
+type Run = unsafe extern "system" fn(i32) -> i32;
+type Type = unsafe extern "system" fn(*mut i32) -> i32;
+type GetFloat = unsafe extern "system" fn(*const i8, *mut f32) -> i32;
+type SetFloat = unsafe extern "system" fn(*const i8, f32) -> i32;
+type GetString = unsafe extern "system" fn(*const i8, *mut u16) -> i32;
+type SetString = unsafe extern "system" fn(*const i8, *const u16) -> i32;
+type Desc = unsafe extern "system" fn(i32, *mut i32, *mut u16, *mut u16) -> i32;
+pub enum Connection {
+    Banana,
+    Absent,
+    OtherEdition,
+    Unavailable,
+}
+
+pub struct Remote {
+    module: HMODULE,
+    login: NoArg,
+    logout: NoArg,
+    run: Run,
+    vm_type: Type,
+    dirty: NoArg,
+    get_float: GetFloat,
+    set_float: SetFloat,
+    get_string: GetString,
+    set_string: SetString,
+    count: NoArg,
+    desc: Desc,
+    logged_in: bool,
+}
+fn candidates() -> Vec<PathBuf> {
+    let mut paths = vec![];
+    let dll = if cfg!(target_pointer_width = "64") {
+        "VoicemeeterRemote64.dll"
+    } else {
+        "VoicemeeterRemote.dll"
+    };
+    for key in [
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VB:Voicemeeter {17359A74-1236-5467}",
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VB:Voicemeeter",
+    ] {
+        for view in [RRF_SUBKEY_WOW6464KEY,RRF_SUBKEY_WOW6432KEY] {
+            let mut buf=[0u16;2048]; let mut bytes=(buf.len()*2) as u32;
+            let rc=unsafe { RegGetValueW(HKEY_LOCAL_MACHINE,wide(key).as_ptr(),wide("UninstallString").as_ptr(),
+                RRF_RT_REG_SZ|view,std::ptr::null_mut(),buf.as_mut_ptr().cast(),&mut bytes) };
+            if rc==0 {
+                let cmd=from_wide(&buf);
+                let exe=if let Some(quoted)=cmd.trim_start().strip_prefix('"') { quoted.split('"').next().unwrap_or("") }
+                    else { let end=cmd.to_ascii_lowercase().find(".exe").map(|i|i+4).unwrap_or(cmd.len()); &cmd[..end] };
+                if let Some(parent)=PathBuf::from(exe).parent().filter(|p| p.is_absolute()) { paths.push(parent.join(dll)); }
+            }
+        }
+    }
+    for env in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(root) = std::env::var_os(env) {
+            paths.push(PathBuf::from(root).join("VB").join("Voicemeeter").join(dll));
+        }
+    }
+    paths
+}
+impl Remote {
+    pub fn load() -> Result<Self, String> {
+        unsafe {
+            for path in candidates() {
+                if !path.is_file() {
+                    continue;
+                }
+                let module = LoadLibraryExW(
+                    wide(&path).as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                );
+                if module.is_null() {
+                    continue;
+                }
+                macro_rules! symbol {
+                    ($name:literal,$ty:ty) => {{
+                        match GetProcAddress(module, concat!($name, "\0").as_ptr()) {
+                            Some(f) => transmute::<unsafe extern "system" fn() -> isize, $ty>(f),
+                            None => {
+                                FreeLibrary(module);
+                                return Err(format!("Remote DLL missing {}", $name));
+                            }
+                        }
+                    }};
+                }
+                return Ok(Self {
+                    module,
+                    login: symbol!("VBVMR_Login", NoArg),
+                    logout: symbol!("VBVMR_Logout", NoArg),
+                    run: symbol!("VBVMR_RunVoicemeeter", Run),
+                    vm_type: symbol!("VBVMR_GetVoicemeeterType", Type),
+                    dirty: symbol!("VBVMR_IsParametersDirty", NoArg),
+                    get_float: symbol!("VBVMR_GetParameterFloat", GetFloat),
+                    set_float: symbol!("VBVMR_SetParameterFloat", SetFloat),
+                    get_string: symbol!("VBVMR_GetParameterStringW", GetString),
+                    set_string: symbol!("VBVMR_SetParameterStringW", SetString),
+                    count: symbol!("VBVMR_Output_GetDeviceNumber", NoArg),
+                    desc: symbol!("VBVMR_Output_GetDeviceDescW", Desc),
+                    logged_in: false,
+                });
+            }
+        }
+        Err("Voicemeeter Remote DLL was not found. Install Banana first.".into())
+    }
+    pub fn connect(&mut self) -> Connection {
+        if !self.logged_in {
+            match unsafe { (self.login)() } {
+                0 | 1 => self.logged_in = true,
+                -2 => {
+                    unsafe {
+                        (self.logout)();
+                    }
+                    return Connection::Unavailable;
+                }
+                _ => return Connection::Unavailable,
+            }
+        }
+        let mut kind = 0;
+        match unsafe { (self.vm_type)(&mut kind) } {
+            0 if kind == 2 => {
+                if self.sync() {
+                    Connection::Banana
+                } else {
+                    Connection::Unavailable
+                }
+            }
+            0 => Connection::OtherEdition,
+            -2 => Connection::Absent,
+            _ => Connection::Unavailable,
+        }
+    }
+    pub fn launch(&self) -> bool {
+        self.logged_in && unsafe { (self.run)(2) == 0 }
+    }
+    pub fn reset(&mut self) {
+        if self.logged_in {
+            unsafe {
+                (self.logout)();
+            }
+            self.logged_in = false;
+        }
+    }
+    pub fn sync(&self) -> bool {
+        unsafe { (self.dirty)() >= 0 }
+    }
+    pub fn get(&self, param: &str) -> Option<f32> {
+        let key = CString::new(param).ok()?;
+        let mut value = 0.;
+        (unsafe { (self.get_float)(key.as_ptr(), &mut value) } == 0 && value.is_finite())
+            .then_some(value)
+    }
+    pub fn set(&self, param: &str, value: f32) -> bool {
+        let Ok(key) = CString::new(param) else {
+            return false;
+        };
+        unsafe { (self.set_float)(key.as_ptr(), value) == 0 }
+    }
+    pub fn output_name(&self) -> Option<String> {
+        let mut buf = [0u16; 512];
+        let key = b"Bus[0].device.name\0";
+        (unsafe { (self.get_string)(key.as_ptr().cast(), buf.as_mut_ptr()) } == 0)
+            .then(|| from_wide(&buf))
+    }
+    pub fn set_output(&self, name: &str) -> bool {
+        unsafe {
+            (self.set_string)(b"Bus[0].device.wdm\0".as_ptr().cast(), wide(name).as_ptr()) == 0
+        }
+    }
+    pub fn outputs(&self) -> Option<Vec<Device>> {
+        let n = unsafe { (self.count)() };
+        if n < 0 {
+            return None;
+        }
+        let mut list = vec![];
+        for i in 0..n.min(1024) {
+            let mut kind = 0;
+            let mut name = [0u16; 512];
+            let mut id = [0u16; 512];
+            if unsafe { (self.desc)(i, &mut kind, name.as_mut_ptr(), id.as_mut_ptr()) } == 0
+                && kind == 3
+            {
+                let name = from_wide(&name);
+                let id = from_wide(&id);
+                if !id.is_empty()
+                    && !name.is_empty()
+                    && !name.to_lowercase().contains("voicemeeter")
+                    && !list.iter().any(|d: &Device| d.id == id)
+                {
+                    list.push(Device { name, id });
+                }
+            }
+        }
+        Some(list)
+    }
+}
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.reset();
+        unsafe {
+            FreeLibrary(self.module);
+        }
+    }
+}

@@ -1,0 +1,66 @@
+name: Windows verification
+on: [workflow_dispatch, push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: cargo test --locked --target $env:TARGET
+      - run: cargo build --locked --release --target $env:TARGET
+      - name: Build per-user installer
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup --version=6.5.4 --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & $compiler scripts/installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Smoke test installer and executable
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA Knob
+          $startup = Join-Path ([Environment]::GetFolderPath('Startup')) Knob.lnk
+          $setup = Start-Process 'target/installer/Knob-Setup-Windows-x64.exe' -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup' -Wait -PassThru
+          if ($setup.ExitCode -ne 0 -or !(Test-Path "$app/knob.exe") -or !(Test-Path $startup)) { throw 'Installation failed' }
+          $installed = Get-FileHash "$app/knob.exe"
+          $built = Get-FileHash "target/$env:TARGET/release/knob.exe"
+          if ($installed.Hash -ne $built.Hash) { throw 'Installer payload differs from the release executable' }
+          Add-Type -AssemblyName System.Drawing.Common
+          $icon = [Drawing.Icon]::ExtractAssociatedIcon("$app/knob.exe")
+          if (!$icon) { throw 'Could not extract the application icon' }
+          $icon.Dispose()
+          $first = Start-Process "$app/knob.exe" -ArgumentList '--background' -PassThru
+          try {
+            Start-Sleep -Seconds 2
+            if ($first.HasExited) { throw "Knob exited during startup (code $($first.ExitCode))" }
+            $second = Start-Process "$app/knob.exe" -ArgumentList '--background' -PassThru
+            if (!$second.WaitForExit(5000)) {
+              Stop-Process -Id $second.Id
+              throw 'Knob started a second instance'
+            }
+            if ($second.ExitCode -ne 0) { throw 'Second instance exited with an error' }
+          } finally {
+            if (!$first.HasExited) { Stop-Process -Id $first.Id }
+          }
+          Set-Content "$app/settings.ini" 'media=0'
+          $uninstall = Start-Process "$app/unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$app/knob.exe") -or (Test-Path $startup)) { throw 'Uninstallation failed' }
+          if ((Get-Content "$app/settings.ini" -Raw).Trim() -ne 'media=0') { throw 'Uninstallation removed or changed Knob preferences' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Knob-Windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/knob.exe
+            target/installer/Knob-Setup-Windows-x64.exe
+          if-no-files-found: error

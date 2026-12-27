@@ -1,50 +1,36 @@
-# Knob · Sound, simplified.
-**0.1.0 development snapshot** — Windows 10/11, x64 Rust/Win32. Controls the installed Voicemeeter Banana engine; does not replace it. No webview, Electron, audio processing engine, internet service or telemetry.
+# Knob
 
-## Build and use
-1. Install Voicemeeter Banana from VB-Audio and configure your normal Windows default audio playback device to Voicemeeter Input. Keep your existing strip routing intact (A1 enabled on the strips you listen to).
-2. Install stable Rust with the MSVC toolchain and Visual Studio C++ Build Tools (Desktop development with C++). From the extracted Knob folder in PowerShell:
-   ```powershell
-   cargo test
-   cargo build --release
-   .\target\release\knob.exe
-   ```
-   Alternatively run `scripts\build.ps1` subject to your PowerShell execution policy.
-3. Open Settings and select two different physical WDM devices. Knob switches the A1 device, **not A2/A3 or Windows' default endpoint**. It does not modify the routing buttons for your strips, or any virtual outputs. If you already use the same physical device on A2/A3, remove it there first to avoid opening it twice.
-4. Start with Primary. Unplug it to fail over, reconnect it to restore. A manual selection is respected until you manually choose the other output; on a disconnect it is temporarily replaced by the available device.
-5. Ctrl+Alt+S toggles the preferred outputs (S/K/J selectable); volume keys change A1 gain and mute, not the Windows master. Knob's volume range is -60 to 0 dB (0–100% amplitude), deliberately preventing gain boost. Close to tray; use the tray menu to exit. Main screen keyboard shortcuts: 1/2 output, left/right volume, M output mute, I microphone mute. Escape returns from settings or hides the main window.
-6. Select the mic hardware input in Settings, then adjust the gate with +/-; the first run preserves your existing gate. The preset is saved after an explicit change and reapplied on connection. Gate is 0–10 on Banana. No EQ, compressor, B1/B2 controls or live audio meters are exposed.
+Knob is a native Windows 10/11 x64 controller for Voicemeeter Banana. It uses VB-Audio’s installed Remote API and keeps your audio processing in Banana.
 
-## Startup
-Optional current-user installation (no elevation in the app):
+## Install and configure
+
+1. Install Voicemeeter Banana and route Windows playback to Voicemeeter Input. Enable A1 on the strips you want to hear.
+2. Run `Knob-Setup-Windows-x64.exe` from [GitHub Releases](https://github.com/Knoski50/Knob/releases). Select **Start Knob at Windows sign-in** if you want it to start in the tray. The standalone `knob.exe` can also run directly.
+3. In **Settings**, choose two distinct physical WDM outputs. Knob controls A1. Keep those devices free of conflicting assignments on A2 and A3.
+4. Choose the preferred output on the main screen. If it disconnects, automatic failover uses the available output. With **Restore preferred output** enabled, Knob switches back when the preferred device returns.
+5. Use Ctrl+Alt+S to switch outputs. Settings can change the key to K or J. System volume and mute keys control A1 while Banana is connected and media capture is enabled. On the main screen, 1/2 select an output, Left/Right adjust volume, M toggles A1 mute, and I toggles microphone mute.
+6. Select a microphone hardware input in Settings. Adjust the noise gate with −/+ to save a preset that Knob reapplies when it connects. The available range is 0–10.
+7. To launch Spotify at login once Banana is ready, enable **Start Spotify after Banana (login)** and disable Spotify’s separate startup entry. Knob waits for Banana and, when preferred devices are configured, confirmation of an available A1 output.
+
+Closing the main window sends Knob to the tray. Use **Exit** in its tray menu before updating or uninstalling. Uninstall through Windows **Installed apps**. The installer manages Knob’s executable and shortcuts, and leaves Voicemeeter settings and Knob preferences in place. Knob stores its preferences at `%LOCALAPPDATA%\Knob\settings.ini`.
+
+## Build
+
+Install stable Rust with the `x86_64-pc-windows-msvc` target and Visual Studio Build Tools with **Desktop development with C++**. From PowerShell, run:
+
 ```powershell
-.\scripts\install.ps1 -Startup
+cargo test --locked --target x86_64-pc-windows-msvc
+cargo build --locked --release --target x86_64-pc-windows-msvc
 ```
-This copies the executable into LocalAppData, creates a Start-menu shortcut, and registers an immediate logon task. Disable Banana's original startup entry yourself only if necessary; Knob invokes the SDK's Banana launcher as soon as possible. No CPU priority boost or registry modifications. Internal Banana driver initialization cannot be accelerated by Knob.
-For optional Spotify sequencing, disable Spotify's independent startup in Windows/Spotify Settings and enable **Start Spotify after Banana (login)** in Knob. The Spotify URI is launched once after Banana connects and a configured output is confirmed (or no preferred outputs configured). The app never stops an already-running Spotify process. If Banana is unavailable, Spotify waits until audio readiness; start it manually if needed.
-To remove Knob, use `scripts\uninstall.ps1`; saved preferences remain in `%LOCALAPPDATA%\Knob\settings.ini`.
 
-## Implementation notes
-- Windows Core Audio endpoint notifications are posted to the UI message queue and debounced, with a follow-up scan. Fallback enumeration if callback registration fails. A slow 3-second SDK health/parameter check is retained for engine reconnect and the SDK's cache. No background rendering or benchmarks.
-- WDM only in this first snapshot. Preferences retain hardware identifier and name. API selection is by name, with a duplicate-name guard; the active indicator is confirmed by SDK readback rather than blindly set.
-- Native GDI interface with double-buffered painting, DPI-aware sizing, tray icon, and a nonactivating timed fade-in/fade-out overlay. No permanent animation render loop. The keyboard hook processes volume/mute keys only while Banana is reachable and the option is enabled; other keys are passed through.
-- Optional startup task and Spotify launch are disabled unless configured. The app invokes VB's installed Remote DLL through documented functions; it does not bundle or redistribute the DLL.
-- First-run defaults: automatic failover, restore, media keys and auto-launch Banana enabled. No preferred endpoints, gate preset, startup task or Spotify launch configured.
+The release executable is at `target\x86_64-pc-windows-msvc\release\knob.exe`. Build the installer with Inno Setup 6 by passing `scripts\installer.iss` to `ISCC.exe`. GitHub Actions runs the same build and uploads the executable and installer.
 
-## Verification status
-This source snapshot was authored on a Linux workspace with no Rust or Windows compiler and cannot be represented as a tested Windows executable. The provided GitHub Actions workflow builds/tests on Windows when added to a repository. Run the tests and compile before installing. The source includes unit tests for failover, manual preference, dB conversion and Unicode preferences.
+## Runtime and Windows smoke checks
 
-### First Windows smoke test (manual, no benchmark)
-- Compile and run with Banana installed. Confirm status is connected.
-- Choose the two WDM devices, confirm Banana A1 changes and UI confirms selected name.
-- Unplug primary, check secondary after debounce. Reconnect primary; verify restoration. Disable restore and repeat. Manually select secondary; verify this choice persists until manually switched.
-- Toggle global hotkey in a game. Check volume up/down/mute; confirm the A1 fader changes, overlay appears, and B1/B2 are unchanged. Disconnect Banana; check keyboard returns to normal and reconnect works.
-- Confirm gate applies only after explicit adjustment; close and reopen, test Saved state.
-- Check close-to-tray, tray menu dismissal, app exit, startup task, optional Spotify delay and 125%/150% display scaling.
-- Test on the actual Bluetooth/USB/HDMI devices; device events and driver refresh behavior vary. Duplicate friendly names must be renamed in Windows. A1 changes can briefly interrupt audio. A device name reported by the SDK may take time to update; Knob does not continually force an unconfirmed output.
-- Additional main-window animations, installer EXE, and extensive accessibility support are not yet included.
+Knob uses native GDI, Core Audio device notifications and the Voicemeeter Remote DLL. A three-second health check handles reconnects and refreshes the SDK cache. The overlay paints and animates on demand. A1 output identity is based on SDK readback. Choose distinct WDM friendly names because Banana selects outputs by name.
 
-## Reference
-- https://github.com/vburel2018/Voicemeeter-SDK
-- https://download.vb-audio.com/Download_CABLE/VoicemeeterRemoteAPI.pdf
-- https://learn.microsoft.com/en-us/windows/win32/coreaudio/device-events
+GitHub Actions exercises the routing and preferences unit tests, installer, executable startup and single-instance enforcement. Check these separately on a Windows PC with Banana and the intended audio devices:
+
+- Select both WDM devices and confirm the selected device in Banana’s A1 menu. Unplug and reconnect each device and verify failover and restoration.
+- Test the global hotkey and media keys, A1 gain and mute, microphone mute, and the saved gate preset. Restart Banana and confirm reconnect.
+- Check tray controls, the overlay on mixed-DPI monitors, startup at login, and Spotify sequencing.
