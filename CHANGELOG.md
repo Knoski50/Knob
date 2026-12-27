@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Native rounded outer window corners on Windows 11. Windows manages the corner shape when snapped or maximized.
+
 ## 0.2.0
 
 - Frameless landscape window with custom window controls, side-by-side outputs, and compact microphone and Spotify controls.

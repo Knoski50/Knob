@@ -15,7 +15,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
-        Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR},
+        Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        },
         Gdi::*,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
@@ -2421,6 +2423,13 @@ pub fn run() {
             CloseHandle(mutex);
             return;
         }
+        // Let DWM round the custom frame and handle snapped and maximized states.
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&DWMWCP_ROUND as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
         let no_border = 0xfffffffeu32;
         DwmSetWindowAttribute(
             window,
