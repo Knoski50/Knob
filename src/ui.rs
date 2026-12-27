@@ -112,6 +112,7 @@ struct App {
     pressed: Option<Area>,
     release_start: Option<Instant>,
     cursor_wave: Option<i32>,
+    tracking_mouse: bool,
     startup_job: Option<Receiver<Result<bool, String>>>,
     tray_ok: bool,
     launch_at: Option<Instant>,
@@ -144,7 +145,11 @@ impl App {
             overlay,
             icon,
             hook: null_mut(),
-            endpoints: Endpoints::new(window),
+            endpoints: if window.is_null() {
+                None
+            } else {
+                Endpoints::new(window)
+            },
             remote: audio.remote,
             settings,
             list: vec![],
@@ -170,6 +175,7 @@ impl App {
             pressed: None,
             release_start: None,
             cursor_wave: None,
+            tracking_mouse: false,
             startup_job: None,
             tray_ok: false,
             launch_at: audio.launch_at,
@@ -1028,14 +1034,16 @@ struct Canvas {
     dc: HDC,
     sx: f32,
     sy: f32,
+    ox: i32,
+    oy: i32,
 }
 impl Canvas {
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
-            left: (x as f32 * self.sx) as i32,
-            top: (y as f32 * self.sy) as i32,
-            right: ((x + w) as f32 * self.sx) as i32,
-            bottom: ((y + h) as f32 * self.sy) as i32,
+            left: self.ox + (x as f32 * self.sx) as i32,
+            top: self.oy + (y as f32 * self.sy) as i32,
+            right: self.ox + ((x + w) as f32 * self.sx) as i32,
+            bottom: self.oy + ((y + h) as f32 * self.sy) as i32,
         }
     }
     fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
@@ -1224,11 +1232,12 @@ impl App {
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(self.window, &mut r);
             let Area(x, y, w, h) = area;
+            let (scale, ox, oy) = viewport(r.right, r.bottom);
             let rect = RECT {
-                left: x * r.right / W,
-                top: y * r.bottom / H,
-                right: ((x + w) * r.right + W - 1) / W,
-                bottom: ((y + h) * r.bottom + H - 1) / H,
+                left: ox + (x as f32 * scale).floor() as i32,
+                top: oy + (y as f32 * scale).floor() as i32,
+                right: ox + ((x + w) as f32 * scale).ceil() as i32,
+                bottom: oy + ((y + h) as f32 * scale).ceil() as i32,
             };
             InvalidateRect(self.window, &rect, 0);
         }
@@ -1870,6 +1879,16 @@ impl Drop for Surface {
 thread_local! {
     static SURFACES: RefCell<[Option<Surface>;2]> = const { RefCell::new([None,None]) };
 }
+fn viewport(width: i32, height: i32) -> (f32, i32, i32) {
+    let scale = (width as f32 / W as f32)
+        .min(height as f32 / H as f32)
+        .max(0.001);
+    (
+        scale,
+        ((width as f32 - W as f32 * scale) / 2.) as i32,
+        ((height as f32 - H as f32 * scale) / 2.) as i32,
+    )
+}
 unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(window, &mut ps);
@@ -1886,10 +1905,23 @@ unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
                 *buffer = Surface::create(dc, w, h);
             }
             let draw_dc = buffer.as_ref().map_or(dc, |surface| surface.dc);
+            let (sx, sy, ox, oy) = if overlay {
+                (
+                    w as f32 / OVERLAY_W as f32,
+                    h as f32 / OVERLAY_H as f32,
+                    0,
+                    0,
+                )
+            } else {
+                let (scale, ox, oy) = viewport(w, h);
+                (scale, scale, ox, oy)
+            };
             let c = Canvas {
                 dc: draw_dc,
-                sx: w as f32 / (if overlay { OVERLAY_W } else { W }) as f32,
-                sy: h as f32 / (if overlay { OVERLAY_H } else { H }) as f32,
+                sx,
+                sy,
+                ox,
+                oy,
             };
             let dirty = ps.rcPaint;
             if let Some(a) = a {
@@ -1899,7 +1931,31 @@ unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
                 if overlay {
                     draw_overlay(&c, a);
                 } else {
-                    draw_main(&c, a);
+                    let wave = c.rect(WAVE.0, WAVE.1, WAVE.2, WAVE.3);
+                    if !fresh
+                        && !a.settings_page
+                        && dirty.left >= wave.left
+                        && dirty.top >= wave.top
+                        && dirty.right <= wave.right + 1
+                        && dirty.bottom <= wave.bottom + 1
+                    {
+                        c.fill(WAVE.0, WAVE.1, WAVE.2, WAVE.3, CARD);
+                        c.waveform(
+                            WAVE,
+                            if a.a1_known { a.volume } else { 0 },
+                            a.muted,
+                            a.cursor_wave,
+                        );
+                    } else {
+                        let brush = GDI.with(|g| {
+                            *g.borrow_mut()
+                                .brushes
+                                .entry(BG)
+                                .or_insert_with(|| CreateSolidBrush(rgb(BG)))
+                        });
+                        FillRect(draw_dc, &r, brush);
+                        draw_main(&c, a);
+                    }
                 }
                 if !fresh {
                     SelectClipRgn(draw_dc, null_mut());
@@ -1933,7 +1989,11 @@ fn screen_point(l: LPARAM) -> POINT {
 unsafe fn logical_point(window: HWND, point: POINT) -> (i32, i32) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(window, &mut r);
-    (point.x * W / r.right.max(1), point.y * H / r.bottom.max(1))
+    let (scale, ox, oy) = viewport(r.right, r.bottom);
+    (
+        ((point.x - ox) as f32 / scale).floor() as i32,
+        ((point.y - oy) as f32 / scale).floor() as i32,
+    )
 }
 unsafe fn coords(window: HWND, l: LPARAM) -> (i32, i32) {
     logical_point(window, screen_point(l))
@@ -1986,8 +2046,7 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 _ => {}
             }
         }
-        let x = point.x * W / client.right.max(1);
-        let y = point.y * H / client.bottom.max(1);
+        let (x, y) = logical_point(window, point);
         return if y < 72 && ![NAV, MINIMIZE, CLOSE].iter().any(|a| a.contains(x, y)) {
             HTCAPTION
         } else {
@@ -2132,19 +2191,22 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let (x, y) = coords(window, l);
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: window,
-                    dwHoverTime: 0,
-                };
-                TrackMouseEvent(&mut track);
+                if !a.tracking_mouse {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    a.tracking_mouse = TrackMouseEvent(&mut track) != 0;
+                }
                 a.point(x, y);
                 if a.dragging {
                     a.slider(x);
                 }
             }
             WM_MOUSELEAVE => {
+                a.tracking_mouse = false;
                 if !a.dragging {
                     a.leave();
                 }
@@ -2186,6 +2248,7 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     }
                 }
             }
+            WM_SYSCHAR => {}
             WM_KILLFOCUS => {
                 a.cancel_recording();
                 a.repaint();
@@ -2322,6 +2385,7 @@ pub fn run() {
         let icon = LoadIconW(instance, 1usize as *const u16);
         let overlay_class = wide("KnobOverlay");
         let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = instance;
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
@@ -2430,6 +2494,95 @@ mod tests {
                 assert_ne!(UnregisterHotKey(null_mut(), id), 0);
             }
         }
+    }
+
+    #[test]
+    fn a1_readback_is_authoritative_and_coalesces_drag() {
+        use crate::remote::test_api;
+        unsafe {
+            let window = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!window.is_null());
+            let mut app = App::new(
+                window,
+                null_mut(),
+                null_mut(),
+                false,
+                Settings::default(),
+                AudioStartup {
+                    remote: Some(test_api::remote()),
+                    status: String::new(),
+                    launch_at: None,
+                },
+            );
+            app.connected = true;
+            test_api::confirm(model::percent_to_gain(60), false);
+            app.read_a1(true);
+            app.slider(WAVE.0 + WAVE.2 / 2);
+            assert_eq!(test_api::sent(), Some((false, model::percent_to_gain(50))));
+            assert_eq!(app.volume, 60);
+            app.slider(WAVE.0);
+            app.slider(WAVE.0 + WAVE.2 - 1);
+            assert_eq!(test_api::sent(), Some((false, model::percent_to_gain(50))));
+            test_api::confirm(model::percent_to_gain(50), false);
+            app.audio_tick();
+            assert_eq!(app.volume, 50);
+            assert_eq!(test_api::sent(), Some((false, 0.)));
+            test_api::confirm(0., false);
+            app.audio_tick();
+            app.toggle_mute();
+            assert_eq!(test_api::sent(), Some((true, 1.)));
+            assert!(!app.muted);
+            test_api::confirm(0., true);
+            app.audio_tick();
+            assert!(app.muted);
+            test_api::confirm(model::percent_to_gain(35), false);
+            app.read_a1(true);
+            assert_eq!((app.volume, app.muted), (35, false));
+            drop(app);
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn settings_opens_from_cache_with_one_scheduler_job() {
+        let mut app = App::new(
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            false,
+            Settings::default(),
+            AudioStartup {
+                remote: None,
+                status: String::new(),
+                launch_at: None,
+            },
+        );
+        app.open_settings();
+        assert!(app.settings_page);
+        let job = app.startup_job.take().expect("background scheduler query");
+        // Leave a receiver in place to prove repeated Settings navigation reuses the current job.
+        let (marker, receiver) = mpsc::channel();
+        app.startup_job = Some(receiver);
+        app.open_settings();
+        marker.send(Ok(true)).unwrap();
+        assert_eq!(
+            app.startup_job.take().unwrap().try_recv().unwrap(),
+            Ok(true)
+        );
+        assert!(job.recv_timeout(Duration::from_secs(15)).unwrap().is_ok());
     }
 
     #[test]

@@ -236,7 +236,9 @@ impl Drop for Remote {
     fn drop(&mut self) {
         self.reset();
         unsafe {
-            FreeLibrary(self.module);
+            if !self.module.is_null() {
+                FreeLibrary(self.module);
+            }
         }
     }
 }
@@ -273,5 +275,77 @@ fn banana_process_running() -> bool {
         }
         CloseHandle(snapshot);
         found
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_api {
+    use super::*;
+    use std::{cell::Cell, ffi::CStr, ptr::null_mut};
+
+    thread_local! {
+        static A1: Cell<(f32, f32)> = const { Cell::new((0., 0.)) };
+        static SENT: Cell<Option<(bool, f32)>> = const { Cell::new(None) };
+    }
+    pub fn confirm(gain: f32, mute: bool) {
+        A1.set((gain, f32::from(u8::from(mute))));
+    }
+    pub fn sent() -> Option<(bool, f32)> {
+        SENT.get()
+    }
+    pub fn remote() -> Remote {
+        SENT.set(None);
+        unsafe extern "system" fn ok() -> i32 {
+            0
+        }
+        unsafe extern "system" fn arg(_: i32) -> i32 {
+            0
+        }
+        unsafe extern "system" fn kind(target: *mut i32) -> i32 {
+            *target = 2;
+            0
+        }
+        unsafe extern "system" fn read(key: *const i8, value: *mut f32) -> i32 {
+            let (gain, mute) = A1.get();
+            *value = match CStr::from_ptr(key).to_bytes() {
+                b"Bus[0].Gain" => gain,
+                b"Bus[0].Mute" => mute,
+                _ => return -3,
+            };
+            0
+        }
+        unsafe extern "system" fn write(key: *const i8, value: f32) -> i32 {
+            let mute = match CStr::from_ptr(key).to_bytes() {
+                b"Bus[0].Gain" => false,
+                b"Bus[0].Mute" => true,
+                _ => return -3,
+            };
+            SENT.set(Some((mute, value)));
+            0
+        }
+        unsafe extern "system" fn get_string(_: *const i8, _: *mut u16) -> i32 {
+            -3
+        }
+        unsafe extern "system" fn set_string(_: *const i8, _: *const u16) -> i32 {
+            -3
+        }
+        unsafe extern "system" fn desc(_: i32, _: *mut i32, _: *mut u16, _: *mut u16) -> i32 {
+            -3
+        }
+        Remote {
+            module: null_mut(),
+            login: ok,
+            logout: ok,
+            run: arg,
+            vm_type: kind,
+            dirty: ok,
+            get_float: read,
+            set_float: write,
+            get_string,
+            set_string,
+            count: ok,
+            desc,
+            logged_in: true,
+        }
     }
 }
