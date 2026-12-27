@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -52,6 +52,9 @@ pub struct Settings {
     pub spotify: bool,
     pub bindings: [Option<Binding>; 5],
     pub overlay_position: u32,
+    pub defaults: [u32; 2],
+    pub profiles: BTreeMap<String, [u32; 2]>,
+    pub fixed_blue: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -67,6 +70,9 @@ impl Default for Settings {
             spotify: false,
             bindings: DEFAULT_BINDINGS,
             overlay_position: 0,
+            defaults: [50, 50],
+            profiles: BTreeMap::new(),
+            fixed_blue: false,
         }
     }
 }
@@ -96,6 +102,14 @@ fn decode(s: &str) -> Option<String> {
     )
     .ok()
 }
+fn parse_volumes(value: &str) -> Option<[u32; 2]> {
+    let (master, spotify) = value.split_once(',')?;
+    Some([
+        master.parse::<u32>().ok()?.min(100),
+        spotify.parse::<u32>().ok()?.min(100),
+    ])
+}
+
 impl Settings {
     pub fn load() -> Self {
         let mut s = Self::default();
@@ -114,6 +128,19 @@ impl Settings {
                                     s.devices[if key == "secondary" { 1 } else { 0 }] =
                                         Some(Device { id, name });
                                 }
+                            }
+                        }
+                    }
+                    "volume_defaults" => {
+                        if let Some(pair) = parse_volumes(value) {
+                            s.defaults = pair;
+                        }
+                    }
+                    "fixed_blue" => s.fixed_blue = value == "1",
+                    _ if key.starts_with("profile.") => {
+                        if let (Some(id), Some(pair)) = (decode(&key[8..]), parse_volumes(value)) {
+                            if !id.is_empty() {
+                                s.profiles.insert(id, pair);
                             }
                         }
                     }
@@ -182,6 +209,13 @@ impl Settings {
             let value =
                 binding.map_or_else(|| "off".into(), |b| format!("{},{}", b.modifiers, b.key));
             data.push_str(&format!("bind{index}={value}\n"));
+        }
+        data.push_str(&format!(
+            "volume_defaults={},{}\nfixed_blue={}\n",
+            self.defaults[0], self.defaults[1], self.fixed_blue as u8
+        ));
+        for (id, [master, spotify]) in &self.profiles {
+            data.push_str(&format!("profile.{}={master},{spotify}\n", encode(id)));
         }
         let temporary = path.with_extension("tmp");
         fs::write(&temporary, data)?;
@@ -261,6 +295,14 @@ mod tests {
         assert_eq!(parse_binding("0,0"), None);
     }
 
+    #[test]
+    fn profile_values_are_independent_and_bounded() {
+        assert_eq!(parse_volumes("35,72"), Some([35, 72]));
+        assert_eq!(parse_volumes("123,0"), Some([100, 0]));
+        assert_eq!(parse_volumes("35,"), None);
+        let id = "{0.0.0.00000000}.{device}";
+        assert_eq!(decode(&encode(id)).as_deref(), Some(id));
+    }
     #[test]
     fn gains() {
         for p in 0..=100 {

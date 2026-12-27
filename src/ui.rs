@@ -16,7 +16,8 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
         Dwm::{
-            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmGetColorizationColor, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         },
         Gdi::*,
     },
@@ -25,7 +26,10 @@ use windows_sys::Win32::{
 };
 
 const W: i32 = 860;
-const H: i32 = 510;
+const H: i32 = 625;
+const PROFILE_SAVE: usize = 7;
+const FOOTER: Area = Area(28, 594, 804, 28);
+const SPOTIFY_WAVE: Area = Area(455, 480, 357, 78);
 const MEDIA: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
 const EXIT: u32 = WM_APP + 4;
@@ -62,10 +66,11 @@ impl Area {
 struct AudioChange {
     volume: Option<u32>,
     mute: Option<bool>,
+    spotify: Option<u32>,
 }
 impl AudioChange {
     fn empty(self) -> bool {
-        self.volume.is_none() && self.mute.is_none()
+        self.volume.is_none() && self.mute.is_none() && self.spotify.is_none()
     }
 }
 const CABLE_STRIP: u32 = 2;
@@ -123,7 +128,12 @@ struct App {
     early_startup: Option<bool>,
     last_load: Instant,
     spotify_pending: bool,
-    dragging: bool,
+    dragging: Option<Area>,
+    spotify_volume: Option<u32>,
+    profile_id: Option<String>,
+    profile_dirty: bool,
+    profile_restore: Option<[u32; 2]>,
+    palette: Palette,
     wheel_delta: i32,
     overlay_label: String,
     a1_known: bool,
@@ -141,6 +151,7 @@ impl App {
         settings: Settings,
         audio: AudioStartup,
     ) -> Self {
+        let palette = Palette::current(settings.fixed_blue);
         let spotify_pending = background && settings.spotify;
         Self {
             window,
@@ -186,7 +197,12 @@ impl App {
             early_startup: None,
             last_load: Instant::now(),
             spotify_pending,
-            dragging: false,
+            dragging: None,
+            spotify_volume: None,
+            profile_id: None,
+            profile_dirty: false,
+            profile_restore: None,
+            palette,
             wheel_delta: 0,
             overlay_label: String::new(),
             a1_known: false,
@@ -197,8 +213,9 @@ impl App {
         }
     }
     fn save(&mut self) {
-        if let Err(e) = self.settings.save() {
-            self.status = format!("Settings not saved: {e}");
+        match self.settings.save() {
+            Ok(()) => self.profile_dirty = false,
+            Err(e) => self.status = format!("Settings not saved: {e}"),
         }
     }
     fn repaint(&self) {
@@ -311,6 +328,9 @@ impl App {
                 self.mic_b2 = None;
                 self.cable_b2 = None;
                 self.a1_known = false;
+                self.spotify_volume = None;
+                self.profile_id = None;
+                self.profile_restore = None;
                 self.audio_queue = AudioChange::default();
                 self.audio_flight = None;
                 unsafe {
@@ -363,7 +383,11 @@ impl App {
         if !was || self.endpoints.as_ref().map_or(true, |e| !e.subscribed) {
             self.refresh_devices();
         }
-        if self.spotify_pending && self.settings.spotify && self.pending.is_none() {
+        if self.spotify_pending
+            && self.settings.spotify
+            && self.pending.is_none()
+            && self.profile_restore.is_none()
+        {
             let desired = model::choose(
                 self.requested,
                 self.active,
@@ -442,7 +466,8 @@ impl App {
             }
         }
         if self.settings_page && !self.keybinds_page {
-            self.invalidate(Area(30, 353, 800, 136));
+            self.invalidate(setting_row(10));
+            self.invalidate(FOOTER);
         }
     }
     fn open_settings(&mut self) {
@@ -483,7 +508,6 @@ impl App {
         if !r.sync() {
             return;
         }
-        self.read_a1(false);
         let Some(r) = self.remote.as_ref() else {
             return;
         };
@@ -499,12 +523,14 @@ impl App {
         if let Some(g) = r.get(&self.mic_param("Gate")) {
             self.gate = g;
         }
-        let found =
-            r.output_name().map(|name| {
-                self.settings.devices.iter().enumerate().position(|(i, d)| {
-                    self.available[i] && d.as_ref().is_some_and(|d| d.name == name)
-                })
-            });
+        let name = r.output_name();
+        let found = name.as_ref().map(|name| {
+            self.settings.devices.iter().enumerate().position(|(i, d)| {
+                self.available[i]
+                    && d.as_ref().is_some_and(|d| d.name == *name)
+                    && self.list.iter().filter(|entry| entry.name == *name).count() == 1
+            })
+        });
         if let Some((target, when)) = self.pending {
             if found == Some(Some(target)) {
                 self.active = Some(target);
@@ -520,6 +546,42 @@ impl App {
         } else if let Some(found) = found {
             self.active = found;
         }
+        if self.pending.is_none() && name.is_some() {
+            let id = self
+                .active
+                .and_then(|i| self.settings.devices[i].as_ref())
+                .map(|d| d.id.clone());
+            if id != self.profile_id {
+                self.profile_id = id;
+                self.audio_queue = AudioChange::default();
+                self.audio_flight = None;
+                self.profile_restore = self.profile_id.as_ref().map(|id| {
+                    self.settings
+                        .profiles
+                        .get(id)
+                        .copied()
+                        .unwrap_or(self.settings.defaults)
+                });
+                if let Some([master, spotify]) = self.profile_restore {
+                    self.audio_queue.volume = Some(master);
+                    self.audio_queue.spotify = Some(spotify);
+                }
+                self.read_a1(false);
+                self.flush_audio();
+                if self.audio_flight.is_none()
+                    && self.profile_restore.take().is_some_and(|pair| {
+                        self.a1_known
+                            && self.volume == pair[0]
+                            && self.spotify_volume == Some(pair[1])
+                    })
+                {
+                    self.remember_profile();
+                }
+                self.repaint();
+                return;
+            }
+        }
+        self.read_a1(false);
     }
     fn refresh_devices(&mut self) {
         if !self.connected {
@@ -575,6 +637,9 @@ impl App {
         self.repaint();
     }
     fn switch(&mut self, i: usize, manual: bool) {
+        if self.pending.is_some() || self.profile_restore.is_some() {
+            return;
+        }
         if !self.connected || !self.available[i] {
             self.status = "Selected device is unavailable".into();
             self.repaint();
@@ -595,15 +660,35 @@ impl App {
         if self.active == Some(i) && self.pending.is_none() {
             return;
         }
-        if self
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.set_output(&device.name))
-        {
+        let name = device.name.clone();
+        let target = self
+            .settings
+            .profiles
+            .get(&device.id)
+            .copied()
+            .unwrap_or(self.settings.defaults);
+        self.read_a1(true);
+        self.remember_profile();
+        let in_flight = self.audio_flight.is_some();
+        self.audio_queue = AudioChange::default();
+        self.audio_flight = None;
+        let remote = self.remote.as_ref().unwrap();
+        let lower = self.a1_known && (target[0] < self.volume || in_flight);
+        if lower {
+            remote.set(
+                "Bus[0].Gain",
+                model::percent_to_gain(target[0].min(self.volume)),
+            );
+        }
+        if remote.set_output(&name) {
+            self.profile_id = None;
             self.pending = Some((i, Instant::now()));
-            self.status = format!("Switching to {}…", device.name);
+            self.status = format!("Switching to {name}…");
             self.schedule_health();
         } else {
+            if lower {
+                remote.set("Bus[0].Gain", model::percent_to_gain(self.volume));
+            }
             self.failed = Some(i);
             self.status = "Banana rejected the output selection".into();
         }
@@ -624,6 +709,9 @@ impl App {
         if sync && !remote.sync() {
             return;
         }
+        let spotify = remote.get("Strip[2].Gain").map(model::gain_to_percent);
+        let spotify_changed = self.spotify_volume != spotify;
+        self.spotify_volume = spotify;
         let (Some(gain), Some(mute)) = (remote.get("Bus[0].Gain"), remote.get("Bus[0].Mute"))
         else {
             return;
@@ -638,23 +726,73 @@ impl App {
         if (first || changed) && !self.settings_page {
             self.invalidate(Area(28, 207, 804, 178));
         }
-        if changed {
+        if spotify_changed && !self.settings_page {
+            self.invalidate(Area(437, 397, 395, 182));
+        }
+        if changed && self.pending.is_none() && self.profile_restore.is_none() {
             self.show_overlay();
+        }
+        if self.pending.is_none()
+            && self.profile_restore.is_none()
+            && (first || changed || spotify_changed)
+        {
+            self.remember_profile();
+        }
+    }
+    fn remember_profile(&mut self) {
+        let (Some(id), Some(spotify)) = (&self.profile_id, self.spotify_volume) else {
+            return;
+        };
+        let Some(device) = self
+            .settings
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.id == *id)
+        else {
+            return;
+        };
+        // A1 can also change outside Knob, between normal device refreshes.
+        if self
+            .remote
+            .as_ref()
+            .and_then(Remote::output_name)
+            .as_deref()
+            != Some(device.name.as_str())
+        {
+            return;
+        }
+        let values = [self.volume, spotify];
+        if self.settings.profiles.get(id) != Some(&values) {
+            self.settings.profiles.insert(id.clone(), values);
+            self.profile_dirty = true;
+            unsafe {
+                SetTimer(self.window, PROFILE_SAVE, 450, None);
+            }
         }
     }
     fn audio_tick(&mut self) {
         self.read_a1(true);
         if let Some((change, since)) = self.audio_flight {
             let confirmed = change.volume.is_none_or(|v| v == self.volume)
-                && change.mute.is_none_or(|m| m == self.muted);
+                && change.mute.is_none_or(|m| m == self.muted)
+                && change
+                    .spotify
+                    .is_none_or(|v| Some(v) == self.spotify_volume);
             if !confirmed && since.elapsed() < Duration::from_millis(700) {
                 return;
             }
             if !confirmed {
                 self.status = "Banana did not confirm the A1 change".into();
-                self.invalidate(Area(28, 478, 804, 30));
+                self.invalidate(FOOTER);
             }
             self.audio_flight = None;
+            if self.profile_restore.take().is_some() {
+                if confirmed {
+                    self.remember_profile();
+                }
+                self.repaint();
+            }
         }
         self.flush_audio();
         if self.audio_flight.is_none() && self.audio_queue.empty() {
@@ -664,7 +802,7 @@ impl App {
         }
     }
     fn flush_audio(&mut self) {
-        if self.audio_flight.is_some() {
+        if self.audio_flight.is_some() || self.pending.is_some() {
             return;
         }
         let Some(remote) = self.remote.as_ref() else {
@@ -688,9 +826,17 @@ impl App {
                 rejected = true;
             }
         }
+        if let Some(value) = change.spotify {
+            if Some(value) == self.spotify_volume {
+                change.spotify = None;
+            } else if !remote.set("Strip[2].Gain", model::percent_to_gain(value)) {
+                change.spotify = None;
+                rejected = true;
+            }
+        }
         if rejected {
             self.status = "Banana rejected the A1 change".into();
-            self.invalidate(Area(28, 479, 804, 28));
+            self.invalidate(FOOTER);
         }
         if !change.empty() {
             self.audio_flight = Some((change, Instant::now()));
@@ -700,7 +846,11 @@ impl App {
         }
     }
     fn set_volume(&mut self, percent: u32) {
-        if self.connected && self.a1_known {
+        if self.connected
+            && self.a1_known
+            && self.pending.is_none()
+            && self.profile_restore.is_none()
+        {
             self.audio_queue.volume = Some(percent);
             self.flush_audio();
         }
@@ -734,7 +884,7 @@ impl App {
         if self.audio_flight.is_none() {
             self.read_a1(true);
         }
-        if !self.a1_known {
+        if !self.a1_known || self.pending.is_some() || self.profile_restore.is_some() {
             return;
         }
         let base = self
@@ -965,6 +1115,9 @@ impl App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        if self.profile_dirty {
+            let _ = self.settings.save();
+        }
         unsafe {
             TAKE_MEDIA.store(false, Ordering::Release);
             HOOK_TARGET.store(0, Ordering::Release);
@@ -1033,6 +1186,7 @@ impl Drop for GdiCache {
 }
 thread_local! { static GDI: RefCell<GdiCache> = RefCell::new(GdiCache::default()); }
 struct Canvas {
+    palette: Palette,
     dc: HDC,
     sx: f32,
     sy: f32,
@@ -1134,7 +1288,7 @@ impl Canvas {
         }
     }
     fn toggle(&self, x: i32, y: i32, on: bool) {
-        let c = if on { BLUE } else { 0x424b59 };
+        let c = if on { self.palette.text } else { 0x424b59 };
         self.rounded(x, y, 40, 22, 22, c, c);
         self.rounded(
             x + if on { 20 } else { 3 },
@@ -1156,7 +1310,7 @@ const MIC_MUTE: Area = Area(308, 415, 97, 41);
 const MIC_B2: Area = Area(219, 415, 80, 41);
 const CABLE_B2: Area = Area(730, 415, 82, 41);
 const KEYBINDS: Area = Area(674, 88, 158, 42);
-const SETTINGS_LABELS: [&str; 12] = [
+const SETTINGS_LABELS: [&str; 15] = [
     "Primary output",
     "Secondary output",
     "Automatic failover",
@@ -1169,6 +1323,9 @@ const SETTINGS_LABELS: [&str; 12] = [
     "Start Spotify after Banana",
     "Early startup",
     "Overlay position",
+    "Default master volume",
+    "Default Spotify volume",
+    "Fixed electric blue",
 ];
 fn setting_row(i: usize) -> Area {
     Area(
@@ -1250,17 +1407,26 @@ impl App {
         header.or_else(|| {
             if !self.settings_page {
                 [
-                    OUTPUTS[0], OUTPUTS[1], MUTE, MIC_MUTE, MIC_B2, CABLE_B2, WAVE,
+                    OUTPUTS[0],
+                    OUTPUTS[1],
+                    MUTE,
+                    MIC_MUTE,
+                    MIC_B2,
+                    CABLE_B2,
+                    WAVE,
+                    SPOTIFY_WAVE,
                 ]
                 .into_iter()
-                .find(|a| a.contains(x, y) && (*a != WAVE || self.connected))
+                .find(|a| {
+                    a.contains(x, y) && ((*a != WAVE && *a != SPOTIFY_WAVE) || self.connected)
+                })
             } else if self.keybinds_page {
                 (0..5)
                     .flat_map(|i| [binding_row(i), clear_row(i)])
                     .find(|a| a.contains(x, y))
             } else {
                 std::iter::once(KEYBINDS)
-                    .chain((0..12).map(setting_row))
+                    .chain((0..SETTINGS_LABELS.len()).map(setting_row))
                     .find(|a| a.contains(x, y))
             }
         })
@@ -1276,14 +1442,14 @@ impl App {
                 self.invalidate(new);
             }
         }
-        let cursor = if self.dragging || hit == Some(WAVE) {
-            Some(x.clamp(WAVE.0, WAVE.0 + WAVE.2 - 1))
-        } else {
-            None
-        };
+        let wave = self
+            .dragging
+            .or(hit.filter(|area| *area == WAVE || *area == SPOTIFY_WAVE));
+        let cursor = wave.map(|area| x.clamp(area.0, area.0 + area.2 - 1));
         if self.cursor_wave != cursor {
             self.cursor_wave = cursor;
             self.invalidate(WAVE);
+            self.invalidate(SPOTIFY_WAVE);
         }
     }
     fn leave(&mut self) {
@@ -1292,6 +1458,7 @@ impl App {
         }
         self.cursor_wave = None;
         self.invalidate(WAVE);
+        self.invalidate(SPOTIFY_WAVE);
     }
     fn cancel_recording(&mut self) {
         if self.recording.take().is_some() {
@@ -1310,8 +1477,8 @@ impl App {
     }
     fn click(&mut self, x: i32, y: i32) {
         let Some(area) = self.hit(x, y) else { return };
-        if area == WAVE {
-            self.dragging = true;
+        if area == WAVE || area == SPOTIFY_WAVE {
+            self.dragging = Some(area);
             unsafe {
                 SetCapture(self.window);
             }
@@ -1371,7 +1538,7 @@ impl App {
                 self.repaint();
                 return;
             }
-            let Some(i) = (0..12).find(|i| area == setting_row(*i)) else {
+            let Some(i) = (0..SETTINGS_LABELS.len()).find(|i| area == setting_row(*i)) else {
                 return;
             };
             match i {
@@ -1426,6 +1593,20 @@ impl App {
                     self.settings.overlay_position = (self.settings.overlay_position + 1) % 4;
                     self.save();
                 }
+                12 | 13 => {
+                    let volume = &mut self.settings.defaults[i - 12];
+                    *volume = if x >= area.0 + area.2 - 60 {
+                        (*volume + 5).min(100)
+                    } else {
+                        volume.saturating_sub(5)
+                    };
+                    self.save();
+                }
+                14 => {
+                    self.settings.fixed_blue = !self.settings.fixed_blue;
+                    self.refresh_palette();
+                    self.save();
+                }
                 _ => {}
             }
             self.invalidate(area);
@@ -1449,7 +1630,18 @@ impl App {
         }
     }
     fn slider(&mut self, x: i32) {
-        self.set_volume(model::waveform_percent(x, WAVE.0, WAVE.2));
+        let area = self.dragging.unwrap_or(WAVE);
+        let percent = model::waveform_percent(x, area.0, area.2);
+        if area == WAVE {
+            self.set_volume(percent);
+        } else if self.connected
+            && self.spotify_volume.is_some()
+            && self.pending.is_none()
+            && self.profile_restore.is_none()
+        {
+            self.audio_queue.spotify = Some(percent);
+            self.flush_audio();
+        }
     }
 }
 
@@ -1460,6 +1652,59 @@ fn mix(a: u32, b: u32, count: u32, total: u32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Palette {
+    text: u32,
+    base: u32,
+    bands: [u32; 16],
+}
+impl Palette {
+    fn current(fixed: bool) -> Self {
+        let mut argb = 0;
+        let mut opaque = 0;
+        let system = !fixed && unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) } >= 0;
+        let base = if system { argb & 0xffffff } else { 0x2362f3 };
+        let text = if system {
+            mix(base, 0xffffff, 3, 5)
+        } else {
+            BLUE
+        };
+        let dark = if system {
+            mix(base, 0xffffff, 1, 4)
+        } else {
+            base
+        };
+        let light = if system {
+            mix(base, 0xffffff, 2, 3)
+        } else {
+            0x47c5ff
+        };
+        Self {
+            text,
+            base,
+            bands: std::array::from_fn(|i| mix(dark, light, i as u32, 15)),
+        }
+    }
+}
+impl App {
+    fn refresh_palette(&mut self) {
+        let palette = Palette::current(self.settings.fixed_blue);
+        if palette != self.palette {
+            self.palette = palette;
+            GDI.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let mut old = std::mem::take(&mut *cache);
+                std::mem::swap(&mut cache.fonts, &mut old.fonts);
+            });
+            self.repaint();
+            unsafe {
+                if IsWindowVisible(self.overlay) != 0 {
+                    InvalidateRect(self.overlay, null(), 0);
+                }
+            }
+        }
+    }
+}
 impl Canvas {
     fn panel(&self, app: &App, area: Area, active: bool, enabled: bool) {
         let Area(x, y, w, h) = area;
@@ -1473,21 +1718,25 @@ impl Canvas {
         };
         let inset = (phase / 3) as i32;
         let face = if active {
-            0x12304d
+            mix(CARD, self.palette.base, 1, 4)
         } else if hover {
             0x232d3e
         } else {
             CARD
         };
-        let edge = if hover || active { 0x4779ac } else { BORDER };
+        let edge = if hover || active {
+            mix(BORDER, self.palette.text, 1, 2)
+        } else {
+            BORDER
+        };
         self.rounded(
             x + inset,
             y + inset,
             w - 2 * inset,
             h - 2 * inset,
             14,
-            mix(face, 0x102e51, phase, 6),
-            mix(edge, BLUE, phase, 6),
+            mix(face, mix(CARD, self.palette.base, 1, 3), phase, 6),
+            mix(edge, self.palette.text, phase, 6),
         );
     }
     fn action(&self, app: &App, area: Area, title: &str, active: bool, enabled: bool) {
@@ -1503,7 +1752,7 @@ impl Canvas {
             if !enabled {
                 SUB
             } else if active {
-                BLUE
+                self.palette.text
             } else {
                 FG
             },
@@ -1526,12 +1775,18 @@ impl Canvas {
             let lit = !muted && (left + 1) * 100 < volume as i32 * w;
             let hover = cursor.is_some_and(|p| (left - p).abs() <= w / 30);
             let color = if lit {
-                mix(0x2362f3, 0x47c5ff, band, 15)
+                self.palette.bands[band as usize]
             } else {
                 inactive
             };
             if lit {
-                self.fill(x + left - 1, top - 1, width + 2, bar + 2, 0x132d52);
+                self.fill(
+                    x + left - 1,
+                    top - 1,
+                    width + 2,
+                    bar + 2,
+                    mix(CARD, self.palette.base, 1, 4),
+                );
             }
             self.fill(
                 x + left,
@@ -1569,10 +1824,18 @@ const fn wave_heights() -> [i32; 96] {
 
 fn draw_main(c: &Canvas, a: &App) {
     c.fill(0, 0, W, H, BG);
-    c.rounded(28, 20, 34, 34, 13, 0x172e4c, 0x2b61a0);
-    c.fill(37, 35, 3, 6, BLUE);
-    c.fill(43, 29, 3, 18, BLUE);
-    c.fill(49, 33, 3, 10, BLUE);
+    c.rounded(
+        28,
+        20,
+        34,
+        34,
+        13,
+        mix(CARD, c.palette.base, 1, 4),
+        mix(BORDER, c.palette.text, 1, 2),
+    );
+    c.fill(37, 35, 3, 6, c.palette.text);
+    c.fill(43, 29, 3, 18, c.palette.text);
+    c.fill(49, 33, 3, 10, c.palette.text);
     c.text(
         76,
         16,
@@ -1646,6 +1909,7 @@ fn draw_main(c: &Canvas, a: &App) {
                 8 => Some(a.settings.launch),
                 9 => Some(a.settings.spotify),
                 10 => a.early_startup,
+                14 => Some(a.settings.fixed_blue),
                 _ => None,
             };
             if a.startup_job.is_some() && i == 10 {
@@ -1653,7 +1917,16 @@ fn draw_main(c: &Canvas, a: &App) {
             } else if let Some(on) = state {
                 c.toggle(x + 335, y + 13, on);
             } else if i == 7 {
-                c.text(x + 203, y, 64, h, &format!("{:.1}", a.gate), 14, BLUE, true);
+                c.text(
+                    x + 203,
+                    y,
+                    64,
+                    h,
+                    &format!("{:.1}", a.gate),
+                    14,
+                    c.palette.text,
+                    true,
+                );
                 c.text(x + 277, y, 100, h, "−        +", 18, FG, true);
             } else {
                 let value = match i {
@@ -1663,12 +1936,13 @@ fn draw_main(c: &Canvas, a: &App) {
                     5 => format!("{}%", a.settings.step),
                     6 => format!("Hardware input {}", a.settings.mic_strip + 1),
                     10 => "Refresh task status".into(),
+                    12 | 13 => format!("{}%      −      +", a.settings.defaults[i - 12]),
                     11 => ["Bottom right", "Bottom left", "Top right", "Top left"]
                         [a.settings.overlay_position as usize]
                         .into(),
                     _ => String::new(),
                 };
-                c.text(x + 202, y, 180, h, &value, 14, BLUE, true);
+                c.text(x + 202, y, 180, h, &value, 14, c.palette.text, true);
             }
         }
     } else {
@@ -1678,11 +1952,11 @@ fn draw_main(c: &Canvas, a: &App) {
             let saved = a.settings.devices[i].as_ref();
             let switching = a.pending.is_some_and(|(target, _)| target == i);
             let (state, color) = if switching {
-                ("Switching…", BLUE)
+                ("Switching…", c.palette.text)
             } else if active {
                 ("●  Active", GREEN)
             } else if a.available[i] {
-                ("●  Standby", BLUE)
+                ("●  Standby", c.palette.text)
             } else if saved.is_some() {
                 ("○  Disconnected", RED)
             } else {
@@ -1727,7 +2001,9 @@ fn draw_main(c: &Canvas, a: &App) {
             SUB,
             false,
         );
-        let percent = if a.a1_known {
+        let percent = if let Some(pair) = a.profile_restore {
+            format!("{}%", pair[0])
+        } else if a.a1_known {
             format!("{}%", a.volume)
         } else {
             "—".into()
@@ -1739,7 +2015,7 @@ fn draw_main(c: &Canvas, a: &App) {
             54,
             &percent,
             37,
-            if a.muted { SUB } else { BLUE },
+            if a.muted { SUB } else { c.palette.text },
             true,
         );
         c.action(
@@ -1751,12 +2027,14 @@ fn draw_main(c: &Canvas, a: &App) {
         );
         c.waveform(
             WAVE,
-            if a.a1_known { a.volume } else { 0 },
+            a.profile_restore
+                .map_or(if a.a1_known { a.volume } else { 0 }, |pair| pair[0]),
             a.muted,
-            a.cursor_wave,
+            a.cursor_wave
+                .filter(|_| a.dragging.or(a.hovered) == Some(WAVE)),
         );
-        c.rounded(28, 397, 395, 77, 16, CARD, BORDER);
-        c.rounded(437, 397, 395, 77, 16, CARD, BORDER);
+        c.rounded(28, 397, 395, 182, 16, CARD, BORDER);
+        c.rounded(437, 397, 395, 182, 16, CARD, BORDER);
         c.text(46, 403, 167, 30, "Microphone", 19, FG, true);
         c.text(
             46,
@@ -1787,6 +2065,24 @@ fn draw_main(c: &Canvas, a: &App) {
             SUB,
             false,
         );
+        let spotify = a.profile_restore.map(|pair| pair[1]).or(a.spotify_volume);
+        c.text(
+            650,
+            414,
+            74,
+            42,
+            &spotify.map_or("—".into(), |value| format!("{value}%")),
+            24,
+            c.palette.text,
+            true,
+        );
+        c.waveform(
+            SPOTIFY_WAVE,
+            spotify.unwrap_or(0),
+            false,
+            a.cursor_wave
+                .filter(|_| a.dragging.or(a.hovered) == Some(SPOTIFY_WAVE)),
+        );
         c.action(
             a,
             CABLE_B2,
@@ -1797,19 +2093,27 @@ fn draw_main(c: &Canvas, a: &App) {
     }
     c.rounded(
         30,
-        490,
+        604,
         8,
         8,
         8,
         if a.connected { GREEN } else { RED },
         if a.connected { GREEN } else { RED },
     );
-    c.text(48, 479, 782, 28, &a.status, 12, SUB, false);
+    c.text(48, 593, 782, 28, &a.status, 12, SUB, false);
 }
 
 fn draw_overlay(c: &Canvas, a: &App) {
     c.fill(0, 0, OVERLAY_W, OVERLAY_H, BG);
-    c.rounded(0, 0, OVERLAY_W, OVERLAY_H, 19, 0x151d2a, 0x36557c);
+    c.rounded(
+        0,
+        0,
+        OVERLAY_W,
+        OVERLAY_H,
+        19,
+        0x151d2a,
+        mix(BORDER, c.palette.text, 1, 3),
+    );
     c.text(
         17,
         10,
@@ -1817,7 +2121,7 @@ fn draw_overlay(c: &Canvas, a: &App) {
         32,
         if a.muted { "⊘" } else { "◖))" },
         17,
-        BLUE,
+        c.palette.text,
         true,
     );
     c.text(
@@ -1837,7 +2141,7 @@ fn draw_overlay(c: &Canvas, a: &App) {
         44,
         &format!("{}%", a.volume),
         29,
-        if a.muted { SUB } else { BLUE },
+        if a.muted { SUB } else { c.palette.text },
         true,
     );
     c.waveform(Area(18, 47, 300, 48), a.volume, a.muted, None);
@@ -1919,6 +2223,7 @@ unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
                 (scale, scale, ox, oy)
             };
             let c = Canvas {
+                palette: a.map_or_else(|| Palette::current(true), |app| app.palette),
                 dc: draw_dc,
                 sx,
                 sy,
@@ -1946,7 +2251,8 @@ unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
                             WAVE,
                             if a.a1_known { a.volume } else { 0 },
                             a.muted,
-                            a.cursor_wave,
+                            a.cursor_wave
+                                .filter(|_| a.dragging.or(a.hovered) == Some(WAVE)),
                         );
                     } else {
                         let brush = GDI.with(|g| {
@@ -2122,6 +2428,13 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_TIMER => match w {
                 HEALTH => a.check(),
+                PROFILE_SAVE => {
+                    KillTimer(window, PROFILE_SAVE);
+                    if a.profile_dirty {
+                        a.save();
+                        a.invalidate(FOOTER);
+                    }
+                }
                 VOLUME_TIMER => a.audio_tick(),
                 RELEASE_TIMER => {
                     if let Some(area) = a.pressed {
@@ -2178,6 +2491,9 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 SetTimer(window, DEBOUNCE, 550, None);
             }
             MEDIA => a.media_key(w as u32),
+            WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED | WM_SETTINGCHANGE => {
+                a.refresh_palette()
+            }
             STARTUP_RESULT => a.startup_result(),
             WM_HOTKEY if a.recording.is_none() => match w as i32 - HOTKEY_ID {
                 0 => a.step_volume(1),
@@ -2203,21 +2519,21 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     a.tracking_mouse = TrackMouseEvent(&mut track) != 0;
                 }
                 a.point(x, y);
-                if a.dragging {
+                if a.dragging.is_some() {
                     a.slider(x);
                 }
             }
             WM_MOUSELEAVE => {
                 a.tracking_mouse = false;
-                if !a.dragging {
+                if a.dragging.is_none() {
                     a.leave();
                 }
             }
             WM_LBUTTONUP => {
                 let (x, y) = coords(window, l);
-                if a.dragging {
-                    a.dragging = false;
+                if a.dragging.is_some() {
                     a.slider(x);
+                    a.dragging = None;
                     a.point(x, y);
                     ReleaseCapture();
                 } else if let Some(area) = a.pressed.filter(|_| a.release_start.is_none()) {
@@ -2230,7 +2546,7 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
             WM_CAPTURECHANGED => {
-                a.dragging = false;
+                a.dragging = None;
                 a.leave();
                 if let Some(area) = a.pressed.take() {
                     a.invalidate(area);

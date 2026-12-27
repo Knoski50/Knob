@@ -15,6 +15,12 @@ Knob is a native Windows 10/11 x64 controller for Voicemeeter Banana. It uses VB
 6. Select a microphone hardware input in Settings. Adjust the noise gate with −/+ to save a preset that Knob reapplies when it connects. The available range is 0–10.
 7. Use the **B2** toggle next to microphone mute to route the selected hardware input to B2. The **Spotify** card controls B2 on hardware input 3, where VB-CABLE is connected. If input 3 is also selected as the microphone, both controls display the same route. Knob reads the existing routes on connection and writes B2 only when you click one of the toggles.
 
+## Volume profiles and colour
+
+The Spotify waveform controls hardware input 3 (VB-CABLE). Master volume controls A1. When switching outputs, Knob restores both volumes by device ID. Set first-use defaults in Settings. Spotify input gain also affects the shared B2 mix when that input is routed to B2.
+
+Knob follows the Windows accent colour. Enable **Fixed electric blue** in Settings to keep the blue palette.
+
 ## Early startup
 
 Knob registers one per-user Task Scheduler task with an immediate logon trigger. It runs in the interactive session at limited privileges and works on battery or AC. Enabling or disabling the task also cleans up Knob’s previous startup shortcut and legacy task for this installation. Windows still controls when the logon trigger runs.

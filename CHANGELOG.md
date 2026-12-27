@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Added Spotify gain on hardware input 3, with a dedicated waveform and independent B2 routing.
+- Added persistent per-device master and Spotify profiles with configurable first-use defaults.
+- Added live Windows accent colours and a fixed electric-blue option.
+
 ## 0.2.1
 
 - Native rounded outer window corners on Windows 11. Windows manages the corner shape when snapped or maximized.
