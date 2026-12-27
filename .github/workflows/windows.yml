@@ -31,8 +31,45 @@ jobs:
         run: |
           $app = Join-Path $env:LOCALAPPDATA Knob
           $startup = Join-Path ([Environment]::GetFolderPath('Startup')) Knob.lnk
+          $exe = Join-Path $app 'knob.exe'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $taskName = "Knob Audio Startup-$sid"
+          # Seed the two registrations shipped by the previous installers.
+          New-Item -ItemType Directory -Path (Split-Path -Parent $startup) -Force | Out-Null
+          $shell = New-Object -ComObject WScript.Shell
+          $link = $shell.CreateShortcut($startup)
+          $link.TargetPath = $exe
+          $link.Arguments = '--background'
+          $link.Save()
+          $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
+          $action = New-ScheduledTaskAction -Execute $exe -Argument '--background'
+          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
+          Register-ScheduledTask -TaskName 'Knob Audio Startup' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+
           $setup = Start-Process 'target/installer/Knob-Setup-Windows-x64.exe' -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup' -Wait -PassThru
-          if ($setup.ExitCode -ne 0 -or !(Test-Path "$app/knob.exe") -or !(Test-Path $startup)) { throw 'Installation failed' }
+          if ($setup.ExitCode -ne 0 -or !(Test-Path "$app/knob.exe") -or (Test-Path $startup)) { throw 'Installation or startup shortcut migration failed' }
+          if (Get-ScheduledTask -TaskName 'Knob Audio Startup' -ErrorAction SilentlyContinue) { throw 'Legacy startup task was retained' }
+          $task = Get-ScheduledTask -TaskName $taskName
+          if (@($task.Triggers).Count -ne 1 -or $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger') { throw 'Incorrect startup trigger' }
+          if ($task.Triggers[0].Delay -and [Xml.XmlConvert]::ToTimeSpan($task.Triggers[0].Delay) -ne [TimeSpan]::Zero) { throw 'Startup trigger has a delay' }
+          if ($task.Triggers[0].UserId -ne $sid) {
+            $triggerUser = [Security.Principal.NTAccount]::new($task.Triggers[0].UserId).Translate([Security.Principal.SecurityIdentifier])
+            if ($triggerUser.Value -ne $sid) { throw 'Startup trigger uses the wrong user' }
+          }
+          if ($task.Principal.LogonType -ne 'Interactive' -or $task.Principal.RunLevel -ne 'Limited') { throw 'Incorrect task principal' }
+          if ($task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries -or $task.Settings.MultipleInstances -ne 'IgnoreNew' -or [Xml.XmlConvert]::ToTimeSpan($task.Settings.ExecutionTimeLimit) -ne [TimeSpan]::Zero) { throw 'Incorrect startup task settings' }
+          if (@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ne $exe -or $task.Actions[0].Arguments -ne '--background') { throw 'Incorrect startup action' }
+
+          function Invoke-KnobStartupCommand($command, [int]$expected = 0) {
+            $process = Start-Process $exe -ArgumentList $command -Wait -PassThru
+            if ($process.ExitCode -ne $expected) { throw "Startup command $command returned $($process.ExitCode), expected $expected" }
+          }
+          Invoke-KnobStartupCommand '--startup-status'
+          Invoke-KnobStartupCommand '--enable-startup'
+          Invoke-KnobStartupCommand '--disable-startup'
+          Invoke-KnobStartupCommand '--startup-status' 2
+          Invoke-KnobStartupCommand '--enable-startup'
+
           $installed = Get-FileHash "$app/knob.exe"
           $built = Get-FileHash "target/$env:TARGET/release/knob.exe"
           if ($installed.Hash -ne $built.Hash) { throw 'Installer payload differs from the release executable' }
@@ -40,10 +77,16 @@ jobs:
           $icon = [Drawing.Icon]::ExtractAssociatedIcon("$app/knob.exe")
           if (!$icon) { throw 'Could not extract the application icon' }
           $icon.Dispose()
-          $first = Start-Process "$app/knob.exe" -ArgumentList '--background' -PassThru
+          Start-ScheduledTask -TaskName $taskName
+          $first = $null
           try {
-            Start-Sleep -Seconds 2
-            if ($first.HasExited) { throw "Knob exited during startup (code $($first.ExitCode))" }
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            do {
+              $first = Get-Process knob -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+              if (!$first) { Start-Sleep -Milliseconds 200 }
+            } until ($first -or [DateTime]::UtcNow -ge $deadline)
+            if (!$first -or $first.HasExited) { throw 'The task did not start Knob' }
+            if ($first.MainWindowHandle -ne 0) { throw 'Background startup displayed a main window' }
             $second = Start-Process "$app/knob.exe" -ArgumentList '--background' -PassThru
             if (!$second.WaitForExit(5000)) {
               Stop-Process -Id $second.Id
@@ -51,11 +94,12 @@ jobs:
             }
             if ($second.ExitCode -ne 0) { throw 'Second instance exited with an error' }
           } finally {
-            if (!$first.HasExited) { Stop-Process -Id $first.Id }
+            if ($first -and !$first.HasExited) { Stop-Process -Id $first.Id }
           }
           Set-Content "$app/settings.ini" 'media=0'
           $uninstall = Start-Process "$app/unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Test-Path "$app/knob.exe") -or (Test-Path $startup)) { throw 'Uninstallation failed' }
+          if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { throw 'Uninstall retained the startup task' }
           if ((Get-Content "$app/settings.ini" -Raw).Trim() -ne 'media=0') { throw 'Uninstallation removed or changed Knob preferences' }
       - uses: actions/upload-artifact@v4
         with:

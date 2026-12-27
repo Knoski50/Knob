@@ -2,6 +2,7 @@ use crate::{
     endpoints::{Endpoints, DEVICE_EVENT},
     model::{self, Device, Settings},
     remote::{wide, Connection, Remote},
+    startup,
 };
 use std::{
     cell::RefCell,
@@ -17,7 +18,7 @@ use windows_sys::Win32::{
 };
 
 const W: i32 = 540;
-const H: i32 = 560;
+const H: i32 = 595;
 const MEDIA: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
 const EXIT: u32 = WM_APP + 4;
@@ -27,6 +28,7 @@ const DEBOUNCE: usize = 2;
 const OVERLAY_TIMER: usize = 3;
 const RECHECK: usize = 4;
 const HOTKEY_ID: i32 = 1;
+const CABLE_STRIP: u32 = 2;
 const BG: u32 = 0x101216;
 const CARD: u32 = 0x191d24;
 const BORDER: u32 = 0x303743;
@@ -59,6 +61,8 @@ struct App {
     volume: u32,
     muted: bool,
     mic_muted: bool,
+    mic_b2: Option<bool>,
+    cable_b2: Option<bool>,
     gate: f32,
     settings_page: bool,
     status: String,
@@ -66,6 +70,10 @@ struct App {
     hotkey_ok: bool,
     tray_ok: bool,
     launch_at: Option<Instant>,
+    probe_started: Instant,
+    health_ms: u32,
+    silent_start: bool,
+    early_startup: Option<bool>,
     last_load: Instant,
     spotify_pending: bool,
     dragging: bool,
@@ -74,8 +82,14 @@ struct App {
     overlay_start: Option<Instant>,
 }
 impl App {
-    fn new(window: HWND, overlay: HWND, icon: HICON, background: bool) -> Self {
-        let settings = Settings::load();
+    fn new(
+        window: HWND,
+        overlay: HWND,
+        icon: HICON,
+        background: bool,
+        settings: Settings,
+        audio: AudioStartup,
+    ) -> Self {
         let spotify_pending = background && settings.spotify;
         Self {
             window,
@@ -83,7 +97,7 @@ impl App {
             icon,
             hook: null_mut(),
             endpoints: Endpoints::new(window),
-            remote: None,
+            remote: audio.remote,
             settings,
             list: vec![],
             available: [false; 2],
@@ -95,14 +109,20 @@ impl App {
             volume: 100,
             muted: false,
             mic_muted: false,
+            mic_b2: None,
+            cable_b2: None,
             gate: 0.,
             settings_page: false,
-            status: "Connecting to Banana…".into(),
+            status: audio.status,
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             hotkey_ok: false,
             tray_ok: false,
-            launch_at: None,
-            last_load: Instant::now() - Duration::from_secs(60),
+            launch_at: audio.launch_at,
+            probe_started: Instant::now(),
+            health_ms: 0,
+            silent_start: background,
+            early_startup: None,
+            last_load: Instant::now(),
             spotify_pending,
             dragging: false,
             overlay_label: String::new(),
@@ -150,6 +170,9 @@ impl App {
         }
     }
     fn check(&mut self) {
+        if !self.tray_ok {
+            self.add_tray();
+        }
         let visible = unsafe { IsWindowVisible(self.window) != 0 };
         let before = visible.then(|| (self.display_state(), self.status.clone()));
         if self.remote.is_none() && self.last_load.elapsed() >= Duration::from_secs(10) {
@@ -165,14 +188,19 @@ impl App {
         self.set_media();
         if !self.connected {
             if was {
+                self.probe_started = Instant::now();
                 self.status = "Banana disconnected. Reconnecting…".into();
                 self.active = None;
                 self.pending = None;
                 self.failed = None;
                 self.available = [false; 2];
+                self.mic_b2 = None;
+                self.cable_b2 = None;
             }
             if matches!(connection, Some(Connection::OtherEdition)) {
                 self.status = "Voicemeeter Banana is required".into();
+            } else if matches!(connection, Some(Connection::Starting)) {
+                self.status = "Waiting for the Banana audio engine…".into();
             } else if matches!(connection, Some(Connection::Unavailable)) {
                 self.status = "Waiting for the Voicemeeter Remote API…".into();
                 if let Some(r) = self.remote.as_mut() {
@@ -185,15 +213,11 @@ impl App {
                     .map_or(true, |t| t.elapsed() > Duration::from_secs(30))
             {
                 if let Some(r) = self.remote.as_ref() {
-                    if r.launch() {
-                        self.status = "Starting Voicemeeter Banana…".into();
-                        self.launch_at = Some(Instant::now());
-                    } else {
-                        self.status = "Could not start Voicemeeter Banana".into();
-                        self.launch_at = Some(Instant::now());
-                    }
+                    self.status = request_banana(r);
+                    self.launch_at = Some(Instant::now());
                 }
             }
+            self.schedule_health();
             if before.is_some_and(|(state, status)| {
                 state != self.display_state() || status != self.status
             }) {
@@ -219,11 +243,22 @@ impl App {
         if !was || self.endpoints.as_ref().map_or(true, |e| !e.subscribed) {
             self.refresh_devices();
         }
-        if self.spotify_pending {
-            // Only opt-in startup wrapper; never terminate another app.
-            if self.active.is_some_and(|i| self.available[i])
-                || self.settings.devices.iter().all(Option::is_none)
-            {
+        if self.spotify_pending && self.settings.spotify && self.pending.is_none() {
+            let desired = model::choose(
+                self.requested,
+                self.active,
+                self.available,
+                self.settings.auto,
+                self.settings.restore,
+            );
+            let output_confirmed = match desired {
+                Some(i) => self.active == Some(i),
+                None => {
+                    self.active.is_some_and(|i| self.available[i])
+                        || self.settings.devices.iter().all(Option::is_none)
+                }
+            };
+            if output_confirmed && self.remote.as_ref().is_some_and(Remote::audio_ready) {
                 let result = unsafe {
                     ShellExecuteW(
                         self.window,
@@ -240,13 +275,58 @@ impl App {
                 self.spotify_pending = false;
             }
         }
+        if self.pending.is_none() {
+            self.silent_start = false;
+        }
+        self.schedule_health();
         if before
             .is_some_and(|(state, status)| state != self.display_state() || status != self.status)
         {
             self.repaint();
         }
     }
-    fn display_state(&self) -> (bool, bool, Option<usize>, u32, bool, bool, f32) {
+    fn schedule_health(&mut self) {
+        let waiting = !self.connected || (self.spotify_pending && self.settings.spotify);
+        let elapsed = self.probe_started.elapsed();
+        let interval = if self.pending.is_some() || (waiting && elapsed < Duration::from_secs(4)) {
+            125
+        } else if waiting && elapsed < Duration::from_secs(12) {
+            500
+        } else {
+            3000
+        };
+        if self.health_ms != interval
+            && unsafe { SetTimer(self.window, HEALTH, interval, None) } != 0
+        {
+            self.health_ms = interval;
+        }
+    }
+    fn update_startup(&mut self, mode: &str) {
+        match startup::task(mode) {
+            Ok(enabled) => self.early_startup = Some(enabled),
+            Err(error) => {
+                self.status = format!("Early startup: {error}");
+                self.early_startup = None;
+            }
+        }
+    }
+    fn open_settings(&mut self) {
+        self.settings_page = true;
+        self.update_startup("status");
+    }
+    fn display_state(
+        &self,
+    ) -> (
+        bool,
+        bool,
+        Option<usize>,
+        u32,
+        bool,
+        bool,
+        f32,
+        Option<bool>,
+        Option<bool>,
+    ) {
         (
             self.connected,
             self.hook.is_null(),
@@ -255,6 +335,8 @@ impl App {
             self.muted,
             self.mic_muted,
             self.gate,
+            self.mic_b2,
+            self.cable_b2,
         )
     }
     fn mic_param(&self, p: &str) -> String {
@@ -282,6 +364,12 @@ impl App {
         if let Some(m) = r.get(&self.mic_param("Mute")) {
             self.mic_muted = m >= 0.5;
         }
+        self.cable_b2 = r.get("Strip[2].B2").map(|value| value >= 0.5);
+        self.mic_b2 = if self.settings.mic_strip == CABLE_STRIP {
+            self.cable_b2
+        } else {
+            r.get(&self.mic_param("B2")).map(|value| value >= 0.5)
+        };
         if let Some(g) = r.get(&self.mic_param("Gate")) {
             self.gate = g;
         }
@@ -297,7 +385,9 @@ impl App {
                 self.pending = None;
                 self.failed = None;
                 self.status = format!("{} is active", ["Primary", "Secondary"][target]);
-                self.show_overlay();
+                if !self.silent_start {
+                    self.show_overlay();
+                }
             } else if when.elapsed() >= Duration::from_secs(8) {
                 self.pending = None;
                 self.active = found.flatten();
@@ -389,9 +479,7 @@ impl App {
         {
             self.pending = Some((i, Instant::now()));
             self.status = format!("Switching to {}…", device.name);
-            unsafe {
-                SetTimer(self.window, RECHECK, 700, None);
-            }
+            self.schedule_health();
         } else {
             self.failed = Some(i);
             self.status = "Banana rejected the output selection".into();
@@ -461,6 +549,36 @@ impl App {
             })
         {
             self.mic_muted = !self.mic_muted;
+        }
+        self.repaint();
+    }
+    fn toggle_b2(&mut self, strip: u32) {
+        if !self.connected {
+            return;
+        }
+        let Some(remote) = self.remote.as_ref() else {
+            return;
+        };
+        let param = format!("Strip[{strip}].B2");
+        // Refresh before inverting so a recent Banana-side edit takes precedence.
+        if !remote.sync() {
+            return;
+        }
+        let Some(value) = remote.get(&param) else {
+            self.status = "Could not read B2 routing".into();
+            self.repaint();
+            return;
+        };
+        let enabled = value < 0.5;
+        if remote.set(&param, if enabled { 1.0 } else { 0.0 }) {
+            if strip == self.settings.mic_strip {
+                self.mic_b2 = Some(enabled);
+            }
+            if strip == CABLE_STRIP {
+                self.cable_b2 = Some(enabled);
+            }
+        } else {
+            self.status = "Banana rejected the B2 change".into();
         }
         self.repaint();
     }
@@ -586,7 +704,11 @@ impl App {
     }
     fn click(&mut self, x: i32, y: i32) {
         if y < 76 && x > 430 {
-            self.settings_page = !self.settings_page;
+            if self.settings_page {
+                self.settings_page = false;
+            } else {
+                self.open_settings();
+            }
             self.repaint();
             return;
         }
@@ -624,6 +746,7 @@ impl App {
                 }
                 377..=410 => {
                     self.settings.mic_strip = (self.settings.mic_strip + 1) % 3;
+                    self.mic_b2 = None;
                     self.settings.gate = None;
                     self.save();
                     self.read_parameters();
@@ -641,13 +764,21 @@ impl App {
                     self.settings.spotify = !self.settings.spotify;
                     self.save();
                 }
+                517..=550 => {
+                    let mode = if self.early_startup == Some(true) {
+                        "disable"
+                    } else {
+                        "enable"
+                    };
+                    self.update_startup(mode);
+                }
                 _ => {}
             }
         } else {
             if (106..224).contains(&y) {
                 let i = if x >= 270 { 1 } else { 0 };
                 if self.settings.devices[i].is_none() {
-                    self.settings_page = true;
+                    self.open_settings();
                 } else {
                     self.switch(i, true);
                 }
@@ -659,8 +790,12 @@ impl App {
                     SetCapture(self.window);
                 }
                 self.slider(x);
-            } else if (386..460).contains(&y) && x > 380 {
+            } else if (404..441).contains(&y) && (403..=500).contains(&x) {
                 self.toggle_mic();
+            } else if (404..441).contains(&y) && (313..=388).contains(&x) {
+                self.toggle_b2(self.settings.mic_strip);
+            } else if (490..527).contains(&y) && (425..=500).contains(&x) {
+                self.toggle_b2(CABLE_STRIP);
             }
         }
         self.repaint();
@@ -882,6 +1017,19 @@ impl Canvas {
             0xf5f7fb,
         );
     }
+    fn b2_toggle(&self, x: i32, y: i32, enabled: Option<bool>) {
+        self.text(
+            x,
+            y,
+            27,
+            22,
+            "B2",
+            14,
+            if enabled == Some(true) { BLUE } else { SUB },
+            true,
+        );
+        self.toggle(x + 28, y, enabled == Some(true));
+    }
     fn bar(&self, x: i32, y: i32, w: i32, percent: u32) {
         self.rounded(x, y, w, 8, 8, 0x323a48, 0x323a48);
         let fill = w * percent as i32 / 100;
@@ -982,6 +1130,11 @@ fn draw_main(c: &Canvas, a: &App) {
             "Start Spotify after Banana (login)",
             a.settings.spotify,
         );
+        if let Some(enabled) = a.early_startup {
+            c.setting_toggle(517, "Early startup", enabled);
+        } else {
+            c.setting(517, "Early startup", "Click to enable");
+        }
     } else {
         c.text(28, 78, 480, 24, "OUTPUT DEVICES", 11, SUB, true);
         for i in 0..2 {
@@ -1100,6 +1253,7 @@ fn draw_main(c: &Canvas, a: &App) {
             SUB,
             false,
         );
+        c.b2_toggle(315, 411, a.mic_b2);
         c.button(
             403,
             404,
@@ -1108,18 +1262,31 @@ fn draw_main(c: &Canvas, a: &App) {
             if a.mic_muted { "Unmute" } else { "Mute" },
             a.mic_muted,
         );
+        c.rounded(26, 474, 488, 68, 16, CARD, BORDER);
+        c.text(44, 481, 330, 28, "Spotify", 19, FG, true);
+        c.text(
+            44,
+            509,
+            325,
+            22,
+            "VB-CABLE · Hardware input 3",
+            13,
+            SUB,
+            false,
+        );
+        c.b2_toggle(432, 497, a.cable_b2);
     }
-    c.fill(26, 523, 488, 1, BORDER);
+    c.fill(26, 558, 488, 1, BORDER);
     c.rounded(
         29,
-        538,
+        573,
         8,
         8,
         8,
         if a.connected { GREEN } else { RED },
         if a.connected { GREEN } else { RED },
     );
-    c.text(44, 529, 352, 26, &a.status, 12, SUB, false);
+    c.text(44, 564, 352, 26, &a.status, 12, SUB, false);
     let label = if !a.hotkey_ok {
         "Hotkey unavailable".into()
     } else if a.connected && a.settings.media && a.hook.is_null() {
@@ -1127,7 +1294,7 @@ fn draw_main(c: &Canvas, a: &App) {
     } else {
         format!("Ctrl+Alt+{}", ["S", "K", "J"][a.settings.hotkey as usize])
     };
-    c.text(396, 529, 125, 26, &label, 11, SUB, false);
+    c.text(396, 564, 125, 26, &label, 11, SUB, false);
 }
 fn draw_overlay(c: &Canvas, a: &App) {
     c.fill(0, 0, 300, 94, BG);
@@ -1254,9 +1421,6 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             msg if msg == a.taskbar_created => {
                 a.add_tray();
-                if !a.tray_ok {
-                    ShowWindow(window, SW_SHOW);
-                }
             }
             WM_CLOSE => {
                 if a.tray_ok {
@@ -1275,9 +1439,6 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 RECHECK => {
                     KillTimer(window, RECHECK);
                     a.refresh_devices();
-                    if a.pending.is_some() {
-                        SetTimer(window, RECHECK, 700, None);
-                    }
                 }
                 OVERLAY_TIMER => {
                     if let Some(start) = a.overlay_start {
@@ -1387,6 +1548,46 @@ unsafe extern "system" fn overlay_proc(window: HWND, msg: u32, w: WPARAM, l: LPA
         _ => DefWindowProcW(window, msg, w, l),
     }
 }
+struct AudioStartup {
+    remote: Option<Remote>,
+    status: String,
+    launch_at: Option<Instant>,
+}
+
+impl AudioStartup {
+    fn begin(auto_launch: bool) -> Self {
+        match Remote::load() {
+            Ok(mut remote) => {
+                let mut status = "Connecting to Banana…".to_owned();
+                let launch_at = if matches!(remote.connect(), Connection::Absent) && auto_launch {
+                    status = request_banana(&remote);
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                Self {
+                    remote: Some(remote),
+                    status,
+                    launch_at,
+                }
+            }
+            Err(status) => Self {
+                remote: None,
+                status,
+                launch_at: None,
+            },
+        }
+    }
+}
+
+fn request_banana(remote: &Remote) -> String {
+    if remote.launch() {
+        "Starting Voicemeeter Banana…".into()
+    } else {
+        "Could not start Voicemeeter Banana".into()
+    }
+}
+
 pub fn run() {
     unsafe {
         let background = std::env::args_os().any(|s| s == "--background");
@@ -1405,6 +1606,8 @@ pub fn run() {
             CloseHandle(mutex);
             return;
         }
+        let settings = Settings::load();
+        let audio = AudioStartup::begin(settings.launch);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
         // LoadIconW returns a shared resource handle.
@@ -1461,19 +1664,17 @@ pub fn run() {
             instance,
             null(),
         );
-        let mut app = App::new(window, overlay, icon, background);
+        let mut app = App::new(window, overlay, icon, background, settings, audio);
         HOOK_TARGET.store(window as isize, Ordering::Release);
         app.register_hotkey();
         app.add_tray();
-        let show = !background || !app.tray_ok;
         APP.with(|s| *s.borrow_mut() = Some(app));
-        SetTimer(window, HEALTH, 3000, None);
         APP.with(|s| {
             if let Some(a) = s.borrow_mut().as_mut() {
                 a.check();
             }
         });
-        if show {
+        if !background {
             ShowWindow(window, SW_SHOW);
         }
         let mut msg: MSG = std::mem::zeroed();

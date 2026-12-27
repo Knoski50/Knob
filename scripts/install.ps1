@@ -14,13 +14,7 @@ $link = $shell.CreateShortcut($shortcut)
 $link.TargetPath = $exe
 $link.WorkingDirectory = $dest
 $link.Save()
-if ($Startup) {
-    $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $action = New-ScheduledTaskAction -Execute $exe -Argument '--background' -WorkingDirectory $dest
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $current
-    $principal = New-ScheduledTaskPrincipal -UserId $current -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName 'Knob Audio Startup' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    Write-Host 'Knob will start at sign-in. Disable the existing Banana startup entry manually if it duplicates this task.'
-}
+$mode = if ($Startup) { '--enable-startup' } else { '--disable-startup' }
+$result = Start-Process $exe -ArgumentList $mode -Wait -PassThru
+if ($result.ExitCode -ne 0) { throw 'Could not update Knob startup registration.' }
 Start-Process $exe

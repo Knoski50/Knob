@@ -1,4 +1,4 @@
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 #define Target "x86_64-pc-windows-msvc"
 
 [Setup]
@@ -29,10 +29,36 @@ Source: "..\target\{#Target}\release\knob.exe"; DestDir: "{app}"; Flags: ignorev
 
 [Icons]
 Name: "{userprograms}\Knob"; Filename: "{app}\knob.exe"; WorkingDir: "{app}"
-Name: "{userstartup}\Knob"; Filename: "{app}\knob.exe"; Parameters: "--background"; WorkingDir: "{app}"; Tasks: startup
-
-[InstallDelete]
-Type: files; Name: "{userstartup}\Knob.lnk"; Tasks: not startup
-
 [Run]
 Filename: "{app}\knob.exe"; Description: "Open Knob"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure ConfigureStartup(Enable: Boolean; Uninstalling: Boolean);
+var
+  Action: String;
+  ResultCode: Integer;
+  Exe: String;
+begin
+  Exe := ExpandConstant('{app}\knob.exe');
+  if Uninstalling and not FileExists(Exe) then
+    exit;
+  if Enable then
+    Action := '--enable-startup'
+  else
+    Action := '--disable-startup';
+  if not Exec(Exe, Action, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+      or (ResultCode <> 0) then
+    RaiseException('Knob could not update the current user''s startup registration.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    ConfigureStartup(WizardIsTaskSelected('startup'), False);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    ConfigureStartup(False, True);
+end;

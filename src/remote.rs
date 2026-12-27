@@ -6,8 +6,12 @@ use std::{
     path::PathBuf,
 };
 use windows_sys::Win32::{
-    Foundation::{FreeLibrary, HMODULE},
+    Foundation::{CloseHandle, FreeLibrary, HMODULE, INVALID_HANDLE_VALUE},
     System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        },
         LibraryLoader::{
             GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
@@ -16,6 +20,8 @@ use windows_sys::Win32::{
             RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
             RRF_SUBKEY_WOW6464KEY,
         },
+        RemoteDesktop::ProcessIdToSessionId,
+        Threading::GetCurrentProcessId,
     },
 };
 
@@ -35,6 +41,7 @@ type SetString = unsafe extern "system" fn(*const i8, *const u16) -> i32;
 type Desc = unsafe extern "system" fn(i32, *mut i32, *mut u16, *mut u16) -> i32;
 pub enum Connection {
     Banana,
+    Starting,
     Absent,
     OtherEdition,
     Unavailable,
@@ -146,10 +153,10 @@ impl Remote {
         let mut kind = 0;
         match unsafe { (self.vm_type)(&mut kind) } {
             0 if kind == 2 => {
-                if self.sync() {
+                if self.sync() && self.get("Bus[0].Gain").is_some() {
                     Connection::Banana
                 } else {
-                    Connection::Unavailable
+                    Connection::Starting
                 }
             }
             0 => Connection::OtherEdition,
@@ -158,7 +165,11 @@ impl Remote {
         }
     }
     pub fn launch(&self) -> bool {
-        self.logged_in && unsafe { (self.run)(2) == 0 }
+        self.logged_in && (banana_process_running() || unsafe { (self.run)(2) == 0 })
+    }
+
+    pub fn audio_ready(&self) -> bool {
+        self.get("Bus[0].device.sr").is_some_and(|rate| rate > 0.0)
     }
     pub fn reset(&mut self) {
         if self.logged_in {
@@ -227,5 +238,40 @@ impl Drop for Remote {
         unsafe {
             FreeLibrary(self.module);
         }
+    }
+}
+
+// The Remote API can report no server while an independently launched Banana is starting.
+fn banana_process_running() -> bool {
+    unsafe {
+        let mut session = 0;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+            return false;
+        }
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut result = Process32FirstW(snapshot, &mut entry);
+        let mut found = false;
+        while result != 0 {
+            let name = from_wide(&entry.szExeFile);
+            if name.eq_ignore_ascii_case("voicemeeterpro.exe")
+                || name.eq_ignore_ascii_case("voicemeeterpro_x64.exe")
+            {
+                let mut process_session = 0;
+                if ProcessIdToSessionId(entry.th32ProcessID, &mut process_session) != 0
+                    && process_session == session
+                {
+                    found = true;
+                    break;
+                }
+            }
+            result = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        found
     }
 }

@@ -5,12 +5,20 @@ Knob is a native Windows 10/11 x64 controller for Voicemeeter Banana. It uses VB
 ## Install and configure
 
 1. Install Voicemeeter Banana and route Windows playback to Voicemeeter Input. Enable A1 on the strips you want to hear.
-2. Run `Knob-Setup-Windows-x64.exe` from [GitHub Releases](https://github.com/Knoski50/Knob/releases). Select **Start Knob at Windows sign-in** if you want it to start in the tray. The standalone `knob.exe` can also run directly.
+2. Run `Knob-Setup-Windows-x64.exe` from [GitHub Releases](https://github.com/Knoski50/Knob/releases). Select **Start Knob at Windows sign-in** if you want it to start in the tray. You can change this later with **Early startup** in Settings. The standalone `knob.exe` can also run directly.
 3. In **Settings**, choose two distinct physical WDM outputs. Knob controls A1. Keep those devices free of conflicting assignments on A2 and A3.
 4. Choose the preferred output on the main screen. If it disconnects, automatic failover uses the available output. With **Restore preferred output** enabled, Knob switches back when the preferred device returns.
 5. Use Ctrl+Alt+S to switch outputs. Settings can change the key to K or J. System volume and mute keys control A1 while Banana is connected and media capture is enabled. On the main screen, 1/2 select an output, Left/Right adjust volume, M toggles A1 mute, and I toggles microphone mute.
 6. Select a microphone hardware input in Settings. Adjust the noise gate with −/+ to save a preset that Knob reapplies when it connects. The available range is 0–10.
-7. To launch Spotify at login once Banana is ready, enable **Start Spotify after Banana (login)** and disable Spotify’s separate startup entry. Knob waits for Banana and, when preferred devices are configured, confirmation of an available A1 output.
+7. Use the **B2** toggle next to microphone mute to route the selected hardware input to B2. The **Spotify** card controls B2 on hardware input 3, where VB-CABLE is connected. If input 3 is also selected as the microphone, both controls display the same route. Knob reads the existing routes on connection and writes B2 only when you click one of the toggles.
+
+## Early startup
+
+Knob registers one per-user Task Scheduler task with an immediate logon trigger. It runs in the interactive session at limited privileges and works on battery or AC. Enabling or disabling the task also cleans up Knob’s previous startup shortcut and legacy task for this installation. Windows still controls when the logon trigger runs.
+
+The background launch requests Banana before creating Knob’s windows and stays in the tray. Keep **Start Banana automatically** enabled for Knob to launch it. If you also configured Banana to launch independently, disable that startup entry in Windows or Banana to avoid two separate launch requests. Knob leaves third-party startup entries alone.
+
+For Spotify sequencing, enable **Start Spotify after Banana (login)** and disable Spotify’s independent startup entry. Knob waits for a reported A1 sample rate and, when configured, confirmation of the preferred or failover output before opening Spotify.
 
 Closing the main window sends Knob to the tray. Use **Exit** in its tray menu before updating or uninstalling. Uninstall through Windows **Installed apps**. The installer manages Knob’s executable and shortcuts, and leaves Voicemeeter settings and Knob preferences in place. Knob stores its preferences at `%LOCALAPPDATA%\Knob\settings.ini`.
 
@@ -27,10 +35,11 @@ The release executable is at `target\x86_64-pc-windows-msvc\release\knob.exe`. B
 
 ## Runtime and Windows smoke checks
 
-Knob uses native GDI, Core Audio device notifications and the Voicemeeter Remote DLL. A three-second health check handles reconnects and refreshes the SDK cache. The overlay paints and animates on demand. A1 output identity is based on SDK readback. Choose distinct WDM friendly names because Banana selects outputs by name.
+Knob uses native GDI, Core Audio device notifications and the Voicemeeter Remote DLL. A three-second health check handles reconnects and refreshes the SDK cache. During startup and output confirmation, Knob briefly checks readiness more frequently. The overlay paints and animates on demand. A1 output identity is based on SDK readback. Choose distinct WDM friendly names because Banana selects outputs by name.
 
-GitHub Actions exercises the routing and preferences unit tests, installer, executable startup and single-instance enforcement. Check these separately on a Windows PC with Banana and the intended audio devices:
+GitHub Actions exercises the routing and preferences unit tests, installer, migration and registration of the logon task, task launch, and single-instance enforcement. Check these separately on a Windows PC with Banana and the intended audio devices:
 
 - Select both WDM devices and confirm the selected device in Banana’s A1 menu. Unplug and reconnect each device and verify failover and restoration.
 - Test the global hotkey and media keys, A1 gain and mute, microphone mute, and the saved gate preset. Restart Banana and confirm reconnect.
+- Change both B2 routes in Banana, then confirm Knob updates. Switch each route in Knob and check the corresponding hardware strip in Banana.
 - Check tray controls, the overlay on mixed-DPI monitors, startup at login, and Spotify sequencing.
