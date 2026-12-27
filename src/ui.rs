@@ -1,24 +1,29 @@
 use crate::{
     endpoints::{Endpoints, DEVICE_EVENT},
-    model::{self, Device, Settings},
+    model::{self, Binding, Device, Settings},
     remote::{wide, Connection, Remote},
     startup,
 };
 use std::{
     cell::RefCell,
+    collections::HashMap,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
+    sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::*,
+    Graphics::{
+        Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR},
+        Gdi::*,
+    },
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
-const W: i32 = 540;
-const H: i32 = 595;
+const W: i32 = 860;
+const H: i32 = 510;
 const MEDIA: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
 const EXIT: u32 = WM_APP + 4;
@@ -27,7 +32,40 @@ const HEALTH: usize = 1;
 const DEBOUNCE: usize = 2;
 const OVERLAY_TIMER: usize = 3;
 const RECHECK: usize = 4;
-const HOTKEY_ID: i32 = 1;
+const HOTKEY_ID: i32 = 10;
+const VOLUME_TIMER: usize = 5;
+const RELEASE_TIMER: usize = 6;
+const WM_MOUSELEAVE: u32 = 0x02a3;
+const STARTUP_RESULT: u32 = WM_APP + 6;
+const OVERLAY_W: i32 = 336;
+const OVERLAY_H: i32 = 108;
+const WAVE: Area = Area(48, 277, 764, 92);
+const BIND_NAMES: [&str; 5] = [
+    "Increase master volume",
+    "Decrease master volume",
+    "Toggle master mute",
+    "Show / hide Knob",
+    "Switch output",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Area(i32, i32, i32, i32);
+impl Area {
+    fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.0 && x < self.0 + self.2 && y >= self.1 && y < self.1 + self.3
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct AudioChange {
+    volume: Option<u32>,
+    mute: Option<bool>,
+}
+impl AudioChange {
+    fn empty(self) -> bool {
+        self.volume.is_none() && self.mute.is_none()
+    }
+}
 const CABLE_STRIP: u32 = 2;
 const BG: u32 = 0x101216;
 const CARD: u32 = 0x191d24;
@@ -67,19 +105,29 @@ struct App {
     settings_page: bool,
     status: String,
     taskbar_created: u32,
-    hotkey_ok: bool,
+    hotkeys_ok: [bool; 5],
+    keybinds_page: bool,
+    recording: Option<usize>,
+    hovered: Option<Area>,
+    pressed: Option<Area>,
+    release_start: Option<Instant>,
+    cursor_wave: Option<i32>,
+    startup_job: Option<Receiver<Result<bool, String>>>,
     tray_ok: bool,
     launch_at: Option<Instant>,
     probe_started: Instant,
     health_ms: u32,
-    silent_start: bool,
     early_startup: Option<bool>,
     last_load: Instant,
     spotify_pending: bool,
     dragging: bool,
+    wheel_delta: i32,
     overlay_label: String,
-    last_volume_write: Option<Instant>,
+    a1_known: bool,
+    audio_queue: AudioChange,
+    audio_flight: Option<(AudioChange, Instant)>,
     overlay_start: Option<Instant>,
+    overlay_fading_in: bool,
 }
 impl App {
     fn new(
@@ -115,19 +163,29 @@ impl App {
             settings_page: false,
             status: audio.status,
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
-            hotkey_ok: false,
+            hotkeys_ok: [false; 5],
+            keybinds_page: false,
+            recording: None,
+            hovered: None,
+            pressed: None,
+            release_start: None,
+            cursor_wave: None,
+            startup_job: None,
             tray_ok: false,
             launch_at: audio.launch_at,
             probe_started: Instant::now(),
             health_ms: 0,
-            silent_start: background,
             early_startup: None,
             last_load: Instant::now(),
             spotify_pending,
             dragging: false,
+            wheel_delta: 0,
             overlay_label: String::new(),
-            last_volume_write: None,
+            a1_known: false,
+            audio_queue: AudioChange::default(),
+            audio_flight: None,
             overlay_start: None,
+            overlay_fading_in: false,
         }
     }
     fn save(&mut self) {
@@ -137,7 +195,7 @@ impl App {
     }
     fn repaint(&self) {
         unsafe {
-            if IsWindowVisible(self.window) != 0 {
+            if IsWindowVisible(self.window) != 0 && IsIconic(self.window) == 0 {
                 InvalidateRect(self.window, null(), 0);
             }
         }
@@ -157,23 +215,71 @@ impl App {
             MUTE_HELD.store(false, Ordering::Relaxed);
         }
     }
-    fn register_hotkey(&mut self) {
-        unsafe {
-            UnregisterHotKey(self.window, HOTKEY_ID);
-            let key = [b'S', b'K', b'J'][self.settings.hotkey as usize] as u32;
-            self.hotkey_ok = RegisterHotKey(
-                self.window,
-                HOTKEY_ID,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                key,
-            ) != 0;
+    fn unregister_hotkeys(&mut self) {
+        for (i, registered) in self.hotkeys_ok.iter_mut().enumerate() {
+            if *registered {
+                unsafe {
+                    UnregisterHotKey(self.window, HOTKEY_ID + i as i32);
+                }
+                *registered = false;
+            }
         }
+    }
+    fn register_binding(&self, index: usize, binding: Binding) -> bool {
+        let repeat = if index < 2 { 0 } else { MOD_NOREPEAT };
+        unsafe {
+            RegisterHotKey(
+                self.window,
+                HOTKEY_ID + index as i32,
+                binding.modifiers | repeat,
+                binding.key,
+            ) != 0
+        }
+    }
+    fn register_hotkeys(&mut self) {
+        self.unregister_hotkeys();
+        for (i, binding) in self.settings.bindings.into_iter().enumerate() {
+            self.hotkeys_ok[i] = binding.is_some_and(|b| self.register_binding(i, b));
+        }
+    }
+    fn finish_binding(&mut self, key: u32) {
+        let Some(index) = self.recording else { return };
+        if matches!(key, 0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5) {
+            return;
+        }
+        let down = |vk| unsafe { GetKeyState(vk) < 0 };
+        let modifiers = u32::from(down(0x12))
+            | (u32::from(down(0x11)) << 1)
+            | (u32::from(down(0x10)) << 2)
+            | (u32::from(down(0x5b) || down(0x5c)) << 3);
+        let binding = Binding::new(modifiers, key);
+        self.recording = None;
+        if key != 0x1b {
+            if self
+                .settings
+                .bindings
+                .iter()
+                .enumerate()
+                .any(|(i, b)| i != index && *b == Some(binding))
+                || !self.register_binding(index, binding)
+            {
+                self.status = "Shortcut already in use or reserved by Windows".into();
+            } else {
+                unsafe {
+                    UnregisterHotKey(self.window, HOTKEY_ID + index as i32);
+                }
+                self.settings.bindings[index] = Some(binding);
+                self.save();
+            }
+        }
+        self.register_hotkeys();
+        self.repaint();
     }
     fn check(&mut self) {
         if !self.tray_ok {
             self.add_tray();
         }
-        let visible = unsafe { IsWindowVisible(self.window) != 0 };
+        let visible = unsafe { IsWindowVisible(self.window) != 0 && IsIconic(self.window) == 0 };
         let before = visible.then(|| (self.display_state(), self.status.clone()));
         if self.remote.is_none() && self.last_load.elapsed() >= Duration::from_secs(10) {
             self.last_load = Instant::now();
@@ -196,6 +302,12 @@ impl App {
                 self.available = [false; 2];
                 self.mic_b2 = None;
                 self.cable_b2 = None;
+                self.a1_known = false;
+                self.audio_queue = AudioChange::default();
+                self.audio_flight = None;
+                unsafe {
+                    KillTimer(self.window, VOLUME_TIMER);
+                }
             }
             if matches!(connection, Some(Connection::OtherEdition)) {
                 self.status = "Voicemeeter Banana is required".into();
@@ -275,9 +387,6 @@ impl App {
                 self.spotify_pending = false;
             }
         }
-        if self.pending.is_none() {
-            self.silent_start = false;
-        }
         self.schedule_health();
         if before
             .is_some_and(|(state, status)| state != self.display_state() || status != self.status)
@@ -301,18 +410,39 @@ impl App {
             self.health_ms = interval;
         }
     }
-    fn update_startup(&mut self, mode: &str) {
-        match startup::task(mode) {
-            Ok(enabled) => self.early_startup = Some(enabled),
-            Err(error) => {
-                self.status = format!("Early startup: {error}");
-                self.early_startup = None;
+    fn update_startup(&mut self, mode: &'static str) {
+        if self.startup_job.is_some() {
+            return;
+        }
+        let (send, recv) = mpsc::channel();
+        let window = self.window as usize;
+        match std::thread::Builder::new().spawn(move || {
+            let _ = send.send(startup::task(mode));
+            unsafe {
+                PostMessageW(window as HWND, STARTUP_RESULT, 0, 0);
             }
+        }) {
+            Ok(_) => self.startup_job = Some(recv),
+            Err(error) => self.status = format!("Early startup: {error}"),
+        }
+    }
+    fn startup_result(&mut self) {
+        if let Some(result) = self.startup_job.take().and_then(|job| job.try_recv().ok()) {
+            match result {
+                Ok(enabled) => self.early_startup = Some(enabled),
+                Err(error) => self.status = format!("Early startup: {error}"),
+            }
+        }
+        if self.settings_page && !self.keybinds_page {
+            self.invalidate(Area(30, 353, 800, 136));
         }
     }
     fn open_settings(&mut self) {
         self.settings_page = true;
-        self.update_startup("status");
+        self.keybinds_page = false;
+        if self.early_startup.is_none() {
+            self.update_startup("status");
+        }
     }
     fn display_state(
         &self,
@@ -320,8 +450,6 @@ impl App {
         bool,
         bool,
         Option<usize>,
-        u32,
-        bool,
         bool,
         f32,
         Option<bool>,
@@ -331,8 +459,6 @@ impl App {
             self.connected,
             self.hook.is_null(),
             self.active,
-            self.volume,
-            self.muted,
             self.mic_muted,
             self.gate,
             self.mic_b2,
@@ -349,18 +475,10 @@ impl App {
         if !r.sync() {
             return;
         }
-        if !self.dragging
-            && self
-                .last_volume_write
-                .map_or(true, |t| t.elapsed() > Duration::from_millis(350))
-        {
-            if let Some(g) = r.get("Bus[0].Gain") {
-                self.volume = model::gain_to_percent(g);
-            }
-        }
-        if let Some(m) = r.get("Bus[0].Mute") {
-            self.muted = m >= 0.5;
-        }
+        self.read_a1(false);
+        let Some(r) = self.remote.as_ref() else {
+            return;
+        };
         if let Some(m) = r.get(&self.mic_param("Mute")) {
             self.mic_muted = m >= 0.5;
         }
@@ -385,9 +503,6 @@ impl App {
                 self.pending = None;
                 self.failed = None;
                 self.status = format!("{} is active", ["Primary", "Secondary"][target]);
-                if !self.silent_start {
-                    self.show_overlay();
-                }
             } else if when.elapsed() >= Duration::from_secs(8) {
                 self.pending = None;
                 self.active = found.flatten();
@@ -494,50 +609,133 @@ impl App {
             .unwrap_or(self.requested);
         self.switch(1 - current, true);
     }
-    fn set_volume(&mut self, percent: u32, osd: bool) {
-        if !self.connected || (self.dragging && percent == self.volume) {
+    fn read_a1(&mut self, sync: bool) {
+        let Some(remote) = self.remote.as_ref() else {
+            return;
+        };
+        if sync && !remote.sync() {
             return;
         }
-        if self
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.set("Bus[0].Gain", model::percent_to_gain(percent)))
-        {
-            self.volume = percent.min(100);
-            self.last_volume_write = Some(Instant::now());
-            if osd {
-                self.show_overlay();
-            }
-        } else {
-            self.status = "Banana rejected volume change".into();
+        let (Some(gain), Some(mute)) = (remote.get("Bus[0].Gain"), remote.get("Bus[0].Mute"))
+        else {
+            return;
+        };
+        let volume = model::gain_to_percent(gain);
+        let muted = mute >= 0.5;
+        let first = !self.a1_known;
+        let changed = self.a1_known && (self.volume != volume || self.muted != muted);
+        self.a1_known = true;
+        self.volume = volume;
+        self.muted = muted;
+        if (first || changed) && !self.settings_page {
+            self.invalidate(Area(28, 207, 804, 178));
         }
-        self.repaint();
+        if changed {
+            self.show_overlay();
+        }
     }
-    fn media_key(&mut self, key: u32) {
+    fn audio_tick(&mut self) {
+        self.read_a1(true);
+        if let Some((change, since)) = self.audio_flight {
+            let confirmed = change.volume.is_none_or(|v| v == self.volume)
+                && change.mute.is_none_or(|m| m == self.muted);
+            if !confirmed && since.elapsed() < Duration::from_millis(700) {
+                return;
+            }
+            if !confirmed {
+                self.status = "Banana did not confirm the A1 change".into();
+                self.invalidate(Area(28, 478, 804, 30));
+            }
+            self.audio_flight = None;
+        }
+        self.flush_audio();
+        if self.audio_flight.is_none() && self.audio_queue.empty() {
+            unsafe {
+                KillTimer(self.window, VOLUME_TIMER);
+            }
+        }
+    }
+    fn flush_audio(&mut self) {
+        if self.audio_flight.is_some() {
+            return;
+        }
+        let Some(remote) = self.remote.as_ref() else {
+            return;
+        };
+        let mut change = std::mem::take(&mut self.audio_queue);
+        let mut rejected = false;
+        if let Some(volume) = change.volume {
+            if volume == self.volume {
+                change.volume = None;
+            } else if !remote.set("Bus[0].Gain", model::percent_to_gain(volume)) {
+                change.volume = None;
+                rejected = true;
+            }
+        }
+        if let Some(mute) = change.mute {
+            if mute == self.muted {
+                change.mute = None;
+            } else if !remote.set("Bus[0].Mute", if mute { 1. } else { 0. }) {
+                change.mute = None;
+                rejected = true;
+            }
+        }
+        if rejected {
+            self.status = "Banana rejected the A1 change".into();
+            self.invalidate(Area(28, 479, 804, 28));
+        }
+        if !change.empty() {
+            self.audio_flight = Some((change, Instant::now()));
+            unsafe {
+                SetTimer(self.window, VOLUME_TIMER, 35, None);
+            }
+        }
+    }
+    fn set_volume(&mut self, percent: u32) {
+        if self.connected && self.a1_known {
+            self.audio_queue.volume = Some(percent);
+            self.flush_audio();
+        }
+    }
+    fn step_volume(&mut self, steps: i32) {
         if !self.connected {
             return;
         }
-        self.read_parameters();
+        if self.audio_flight.is_none() {
+            self.read_a1(true);
+        }
+        let base = self
+            .audio_queue
+            .volume
+            .or_else(|| self.audio_flight.and_then(|(change, _)| change.volume))
+            .unwrap_or(self.volume);
+        self.set_volume((base as i32 + steps * self.settings.step as i32).clamp(0, 100) as u32);
+    }
+    fn media_key(&mut self, key: u32) {
         match key {
-            0xad => self.toggle_mute(true),
-            0xae => self.set_volume(self.volume.saturating_sub(self.settings.step), true),
-            0xaf => self.set_volume((self.volume + self.settings.step).min(100), true),
+            0xad => self.toggle_mute(),
+            0xae => self.step_volume(-1),
+            0xaf => self.step_volume(1),
             _ => {}
         }
     }
-    fn toggle_mute(&mut self, osd: bool) {
-        if self.connected
-            && self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.set("Bus[0].Mute", if self.muted { 0. } else { 1. }))
-        {
-            self.muted = !self.muted;
-            if osd {
-                self.show_overlay();
-            }
+    fn toggle_mute(&mut self) {
+        if !self.connected {
+            return;
         }
-        self.repaint();
+        if self.audio_flight.is_none() {
+            self.read_a1(true);
+        }
+        if !self.a1_known {
+            return;
+        }
+        let base = self
+            .audio_queue
+            .mute
+            .or_else(|| self.audio_flight.and_then(|(change, _)| change.mute))
+            .unwrap_or(self.muted);
+        self.audio_queue.mute = Some(!base);
+        self.flush_audio();
     }
     fn toggle_mic(&mut self) {
         if self.connected
@@ -625,18 +823,12 @@ impl App {
             let mut dpi_y = 96;
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
             let dpi = dpi as i32;
-            let w = 300 * dpi / 96;
-            let h = 94 * dpi / 96;
+            let w = OVERLAY_W * dpi / 96;
+            let h = OVERLAY_H * dpi / 96;
             let margin = 20 * dpi / 96;
             let already_visible = IsWindowVisible(self.overlay) != 0;
-            self.overlay_start = Some(
-                Instant::now()
-                    - if already_visible {
-                        Duration::from_millis(110)
-                    } else {
-                        Duration::ZERO
-                    },
-            );
+            self.overlay_start = Some(Instant::now());
+            self.overlay_fading_in = !already_visible;
             SetLayeredWindowAttributes(
                 self.overlay,
                 0,
@@ -646,8 +838,16 @@ impl App {
             SetWindowPos(
                 self.overlay,
                 HWND_TOPMOST,
-                work.right - w - margin,
-                work.bottom - h - margin,
+                if self.settings.overlay_position % 2 == 0 {
+                    work.right - w - margin
+                } else {
+                    work.left + margin
+                },
+                if self.settings.overlay_position < 2 {
+                    work.bottom - h - margin
+                } else {
+                    work.top + margin
+                },
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -658,7 +858,6 @@ impl App {
     }
     fn device_menu(&mut self, i: usize) {
         unsafe {
-            self.refresh_devices();
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
@@ -701,108 +900,6 @@ impl App {
             self.failed = None;
             self.refresh_devices();
         }
-    }
-    fn click(&mut self, x: i32, y: i32) {
-        if y < 76 && x > 430 {
-            if self.settings_page {
-                self.settings_page = false;
-            } else {
-                self.open_settings();
-            }
-            self.repaint();
-            return;
-        }
-        if self.settings_page {
-            match y {
-                96..=138 => self.device_menu(0),
-                146..=188 => self.device_menu(1),
-                202..=235 => {
-                    self.settings.auto = !self.settings.auto;
-                    self.save();
-                    self.refresh_devices();
-                }
-                237..=270 => {
-                    self.settings.restore = !self.settings.restore;
-                    self.save();
-                    self.refresh_devices();
-                }
-                272..=305 => {
-                    self.settings.media = !self.settings.media;
-                    self.set_media();
-                    self.save();
-                }
-                307..=340 => {
-                    self.settings.hotkey = (self.settings.hotkey + 1) % 3;
-                    self.register_hotkey();
-                    self.save();
-                }
-                342..=375 => {
-                    self.settings.step = if self.settings.step >= 10 {
-                        1
-                    } else {
-                        self.settings.step + 1
-                    };
-                    self.save();
-                }
-                377..=410 => {
-                    self.settings.mic_strip = (self.settings.mic_strip + 1) % 3;
-                    self.mic_b2 = None;
-                    self.settings.gate = None;
-                    self.save();
-                    self.read_parameters();
-                }
-                412..=445 => {
-                    if x >= 410 {
-                        self.gate_adjust(if x >= 464 { 0.5 } else { -0.5 });
-                    }
-                }
-                447..=480 => {
-                    self.settings.launch = !self.settings.launch;
-                    self.save();
-                }
-                482..=515 => {
-                    self.settings.spotify = !self.settings.spotify;
-                    self.save();
-                }
-                517..=550 => {
-                    let mode = if self.early_startup == Some(true) {
-                        "disable"
-                    } else {
-                        "enable"
-                    };
-                    self.update_startup(mode);
-                }
-                _ => {}
-            }
-        } else {
-            if (106..224).contains(&y) {
-                let i = if x >= 270 { 1 } else { 0 };
-                if self.settings.devices[i].is_none() {
-                    self.open_settings();
-                } else {
-                    self.switch(i, true);
-                }
-            } else if (260..305).contains(&y) && x > 420 {
-                self.toggle_mute(false);
-            } else if (315..357).contains(&y) && (40..=500).contains(&x) {
-                self.dragging = true;
-                unsafe {
-                    SetCapture(self.window);
-                }
-                self.slider(x);
-            } else if (404..441).contains(&y) && (403..=500).contains(&x) {
-                self.toggle_mic();
-            } else if (404..441).contains(&y) && (313..=388).contains(&x) {
-                self.toggle_b2(self.settings.mic_strip);
-            } else if (490..527).contains(&y) && (425..=500).contains(&x) {
-                self.toggle_b2(CABLE_STRIP);
-            }
-        }
-        self.repaint();
-    }
-    fn slider(&mut self, x: i32) {
-        let p = ((x - 44) * 100 / 452).clamp(0, 100) as u32;
-        self.set_volume(p, false);
     }
     fn add_tray(&mut self) {
         unsafe {
@@ -866,7 +963,7 @@ impl Drop for App {
             if !self.hook.is_null() {
                 UnhookWindowsHookEx(self.hook);
             }
-            UnregisterHotKey(self.window, HOTKEY_ID);
+            self.unregister_hotkeys();
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             data.hWnd = self.window;
@@ -906,6 +1003,27 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 fn rgb(c: u32) -> u32 {
     ((c & 0xff0000) >> 16) | (c & 0xff00) | ((c & 0xff) << 16)
 }
+#[derive(Default)]
+struct GdiCache {
+    brushes: HashMap<u32, HBRUSH>,
+    pens: HashMap<u32, HPEN>,
+    fonts: HashMap<(i32, bool), HFONT>,
+}
+impl Drop for GdiCache {
+    fn drop(&mut self) {
+        for handle in self
+            .brushes
+            .values()
+            .chain(self.pens.values())
+            .chain(self.fonts.values())
+        {
+            unsafe {
+                DeleteObject(*handle);
+            }
+        }
+    }
+}
+thread_local! { static GDI: RefCell<GdiCache> = RefCell::new(GdiCache::default()); }
 struct Canvas {
     dc: HDC,
     sx: f32,
@@ -922,15 +1040,29 @@ impl Canvas {
     }
     fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
         unsafe {
-            let b = CreateSolidBrush(rgb(c));
+            let b = GDI.with(|g| {
+                *g.borrow_mut()
+                    .brushes
+                    .entry(c)
+                    .or_insert_with(|| CreateSolidBrush(rgb(c)))
+            });
             FillRect(self.dc, &self.rect(x, y, w, h), b);
-            DeleteObject(b);
         }
     }
     fn rounded(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32, border: u32) {
         unsafe {
-            let b = CreateSolidBrush(rgb(c));
-            let p = CreatePen(PS_SOLID, 1, rgb(border));
+            let b = GDI.with(|g| {
+                *g.borrow_mut()
+                    .brushes
+                    .entry(c)
+                    .or_insert_with(|| CreateSolidBrush(rgb(c)))
+            });
+            let p = GDI.with(|g| {
+                *g.borrow_mut()
+                    .pens
+                    .entry(border)
+                    .or_insert_with(|| CreatePen(PS_SOLID, 1, rgb(border)))
+            });
             let ob = SelectObject(self.dc, b);
             let op = SelectObject(self.dc, p);
             let a = self.rect(x, y, w, h);
@@ -945,28 +1077,37 @@ impl Canvas {
             );
             SelectObject(self.dc, ob);
             SelectObject(self.dc, op);
-            DeleteObject(b);
-            DeleteObject(p);
         }
     }
     fn text(&self, x: i32, y: i32, w: i32, h: i32, s: &str, size: i32, color: u32, bold: bool) {
         unsafe {
-            let f = CreateFontW(
-                -((size as f32 * self.sy) as i32),
-                0,
-                0,
-                0,
-                if bold { 600 } else { 400 },
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                wide("Segoe UI").as_ptr(),
-            );
+            let pixels = ((size as f32 * self.sy) as i32).max(1);
+            let f = GDI.with(|g| {
+                let mut g = g.borrow_mut();
+                if g.fonts.len() >= 96 && !g.fonts.contains_key(&(pixels, bold)) {
+                    for (_, font) in g.fonts.drain() {
+                        DeleteObject(font);
+                    }
+                }
+                *g.fonts.entry((pixels, bold)).or_insert_with(|| {
+                    CreateFontW(
+                        -pixels,
+                        0,
+                        0,
+                        0,
+                        if bold { 600 } else { 400 },
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET as u32,
+                        OUT_DEFAULT_PRECIS as u32,
+                        CLIP_DEFAULT_PRECIS as u32,
+                        CLEARTYPE_QUALITY as u32,
+                        DEFAULT_PITCH as u32,
+                        wide("Segoe UI").as_ptr(),
+                    )
+                })
+            });
             let old = SelectObject(self.dc, f);
             SetTextColor(self.dc, rgb(color));
             SetBkMode(self.dc, TRANSPARENT as i32);
@@ -980,29 +1121,7 @@ impl Canvas {
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             SelectObject(self.dc, old);
-            DeleteObject(f);
         }
-    }
-    fn button(&self, x: i32, y: i32, w: i32, h: i32, label: &str, selected: bool) {
-        self.rounded(
-            x,
-            y,
-            w,
-            h,
-            12,
-            if selected { 0x203a55 } else { 0x252b35 },
-            if selected { BLUE } else { BORDER },
-        );
-        self.text(
-            x + 12,
-            y,
-            w - 20,
-            h,
-            label,
-            14,
-            if selected { BLUE } else { FG },
-            true,
-        );
     }
     fn toggle(&self, x: i32, y: i32, on: bool) {
         let c = if on { BLUE } else { 0x424b59 };
@@ -1017,363 +1136,874 @@ impl Canvas {
             0xf5f7fb,
         );
     }
-    fn b2_toggle(&self, x: i32, y: i32, enabled: Option<bool>) {
-        self.text(
-            x,
-            y,
-            27,
-            22,
-            "B2",
-            14,
-            if enabled == Some(true) { BLUE } else { SUB },
-            true,
-        );
-        self.toggle(x + 28, y, enabled == Some(true));
-    }
-    fn bar(&self, x: i32, y: i32, w: i32, percent: u32) {
-        self.rounded(x, y, w, 8, 8, 0x323a48, 0x323a48);
-        let fill = w * percent as i32 / 100;
-        if fill > 0 {
-            self.rounded(x, y, fill.max(2), 8, 8, BLUE, BLUE);
+}
+const NAV: Area = Area(630, 19, 110, 38);
+const MINIMIZE: Area = Area(751, 19, 39, 38);
+const CLOSE: Area = Area(798, 19, 40, 38);
+const OUTPUTS: [Area; 2] = [Area(28, 89, 395, 106), Area(437, 89, 395, 106)];
+const MUTE: Area = Area(696, 220, 116, 41);
+const MIC_MUTE: Area = Area(308, 415, 97, 41);
+const MIC_B2: Area = Area(219, 415, 80, 41);
+const CABLE_B2: Area = Area(730, 415, 82, 41);
+const KEYBINDS: Area = Area(674, 88, 158, 42);
+const SETTINGS_LABELS: [&str; 12] = [
+    "Primary output",
+    "Secondary output",
+    "Automatic failover",
+    "Restore preferred output",
+    "Capture media keys",
+    "Volume increment",
+    "Microphone input",
+    "Noise gate preset",
+    "Start Banana automatically",
+    "Start Spotify after Banana",
+    "Early startup",
+    "Overlay position",
+];
+fn setting_row(i: usize) -> Area {
+    Area(
+        28 + (i % 2) as i32 * 409,
+        138 + (i / 2) as i32 * 55,
+        395,
+        47,
+    )
+}
+fn binding_row(i: usize) -> Area {
+    Area(320, 139 + i as i32 * 61, 360, 46)
+}
+fn clear_row(i: usize) -> Area {
+    Area(695, 139 + i as i32 * 61, 137, 46)
+}
+
+fn binding_text(binding: Binding) -> String {
+    let mut label = String::new();
+    for (mask, name) in [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")] {
+        if binding.modifiers & mask != 0 {
+            label.push_str(name);
+            label.push_str(" + ");
         }
-        self.rounded(x + fill - 7, y - 3, 14, 14, 14, FG, FG);
     }
-    fn setting(&self, y: i32, title: &str, value: &str) {
-        self.text(30, y, 270, 30, title, 15, FG, false);
-        self.rounded(310, y + 1, 200, 28, 9, CARD, BORDER);
-        self.text(322, y + 1, 180, 28, value, 13, SUB, false);
+    let key = binding.key;
+    let name = match key {
+        0x30..=0x39 | 0x41..=0x5a => char::from_u32(key).unwrap().to_string(),
+        0x60..=0x69 => format!("Numpad {}", key - 0x60),
+        0x6a => "Numpad *".into(),
+        0x6b => "Numpad +".into(),
+        0x6d => "Numpad −".into(),
+        0x6e => "Numpad .".into(),
+        0x6f => "Numpad /".into(),
+        0x70..=0x87 => format!("F{}", key - 0x6f),
+        _ => {
+            let scan = unsafe { MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX) };
+            let mut buffer = [0u16; 64];
+            let extended = u32::from(scan & 0xff00 != 0) << 24;
+            let count = unsafe {
+                GetKeyNameTextW(
+                    (((scan & 0xff) << 16) | extended) as i32,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as i32,
+                )
+            };
+            if count > 0 {
+                String::from_utf16_lossy(&buffer[..count as usize])
+            } else {
+                format!("Key {key:#04x}")
+            }
+        }
+    };
+    label.push_str(&name);
+    label
+}
+
+impl App {
+    fn invalidate(&self, area: Area) {
+        unsafe {
+            if IsWindowVisible(self.window) == 0 || IsIconic(self.window) != 0 {
+                return;
+            }
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.window, &mut r);
+            let Area(x, y, w, h) = area;
+            let rect = RECT {
+                left: x * r.right / W,
+                top: y * r.bottom / H,
+                right: ((x + w) * r.right + W - 1) / W,
+                bottom: ((y + h) * r.bottom + H - 1) / H,
+            };
+            InvalidateRect(self.window, &rect, 0);
+        }
     }
-    fn setting_toggle(&self, y: i32, title: &str, on: bool) {
-        self.text(30, y, 420, 30, title, 15, FG, false);
-        self.toggle(470, y + 4, on);
+    fn hit(&self, x: i32, y: i32) -> Option<Area> {
+        let mut areas = [NAV, MINIMIZE, CLOSE].into_iter();
+        let header = areas.find(|a| a.contains(x, y));
+        header.or_else(|| {
+            if !self.settings_page {
+                [
+                    OUTPUTS[0], OUTPUTS[1], MUTE, MIC_MUTE, MIC_B2, CABLE_B2, WAVE,
+                ]
+                .into_iter()
+                .find(|a| a.contains(x, y) && (*a != WAVE || self.connected))
+            } else if self.keybinds_page {
+                (0..5)
+                    .flat_map(|i| [binding_row(i), clear_row(i)])
+                    .find(|a| a.contains(x, y))
+            } else {
+                std::iter::once(KEYBINDS)
+                    .chain((0..12).map(setting_row))
+                    .find(|a| a.contains(x, y))
+            }
+        })
+    }
+    fn point(&mut self, x: i32, y: i32) {
+        let hit = self.hit(x, y);
+        if hit != self.hovered {
+            if let Some(old) = self.hovered {
+                self.invalidate(old);
+            }
+            self.hovered = hit;
+            if let Some(new) = hit {
+                self.invalidate(new);
+            }
+        }
+        let cursor = if self.dragging || hit == Some(WAVE) {
+            Some(x.clamp(WAVE.0, WAVE.0 + WAVE.2 - 1))
+        } else {
+            None
+        };
+        if self.cursor_wave != cursor {
+            self.cursor_wave = cursor;
+            self.invalidate(WAVE);
+        }
+    }
+    fn leave(&mut self) {
+        if let Some(area) = self.hovered.take() {
+            self.invalidate(area);
+        }
+        self.cursor_wave = None;
+        self.invalidate(WAVE);
+    }
+    fn cancel_recording(&mut self) {
+        if self.recording.take().is_some() {
+            self.register_hotkeys();
+        }
+    }
+    fn toggle_visibility(&mut self) {
+        unsafe {
+            if IsWindowVisible(self.window) != 0 && IsIconic(self.window) == 0 {
+                ShowWindow(self.window, SW_HIDE);
+            } else {
+                ShowWindow(self.window, SW_RESTORE);
+                SetForegroundWindow(self.window);
+            }
+        }
+    }
+    fn click(&mut self, x: i32, y: i32) {
+        let Some(area) = self.hit(x, y) else { return };
+        if area == WAVE {
+            self.dragging = true;
+            unsafe {
+                SetCapture(self.window);
+            }
+            self.point(x, y);
+            self.slider(x);
+            return;
+        }
+        self.pressed = Some(area);
+        self.release_start = None;
+        unsafe {
+            KillTimer(self.window, RELEASE_TIMER);
+        }
+        self.invalidate(area);
+        unsafe {
+            SetCapture(self.window);
+        }
+    }
+    fn click_action(&mut self, area: Area, x: i32) {
+        if area == CLOSE {
+            unsafe {
+                PostMessageW(self.window, WM_CLOSE, 0, 0);
+            }
+        } else if area == MINIMIZE {
+            unsafe {
+                ShowWindow(self.window, SW_MINIMIZE);
+            }
+        } else if area == NAV {
+            self.cancel_recording();
+            if self.keybinds_page {
+                self.keybinds_page = false;
+            } else if self.settings_page {
+                self.settings_page = false;
+            } else {
+                self.open_settings();
+            }
+            self.repaint();
+        } else if self.keybinds_page {
+            for i in 0..5 {
+                if area == binding_row(i) {
+                    self.unregister_hotkeys();
+                    self.recording = Some(i);
+                    self.repaint();
+                    break;
+                }
+                if area == clear_row(i) {
+                    self.recording = None;
+                    self.settings.bindings[i] = None;
+                    self.register_hotkeys();
+                    self.save();
+                    self.repaint();
+                    break;
+                }
+            }
+        } else if self.settings_page {
+            if area == KEYBINDS {
+                self.keybinds_page = true;
+                self.repaint();
+                return;
+            }
+            let Some(i) = (0..12).find(|i| area == setting_row(*i)) else {
+                return;
+            };
+            match i {
+                0 | 1 => self.device_menu(i),
+                2 => {
+                    self.settings.auto = !self.settings.auto;
+                    self.save();
+                    self.refresh_devices();
+                }
+                3 => {
+                    self.settings.restore = !self.settings.restore;
+                    self.save();
+                    self.refresh_devices();
+                }
+                4 => {
+                    self.settings.media = !self.settings.media;
+                    self.set_media();
+                    self.save();
+                }
+                5 => {
+                    self.settings.step = self.settings.step % 10 + 1;
+                    self.save();
+                }
+                6 => {
+                    self.settings.mic_strip = (self.settings.mic_strip + 1) % 3;
+                    self.mic_b2 = None;
+                    self.settings.gate = None;
+                    self.save();
+                    self.read_parameters();
+                }
+                7 => {
+                    if x >= 707 {
+                        self.gate_adjust(if x >= 769 { 0.5 } else { -0.5 });
+                    }
+                }
+                8 => {
+                    self.settings.launch = !self.settings.launch;
+                    self.save();
+                }
+                9 => {
+                    self.settings.spotify = !self.settings.spotify;
+                    self.save();
+                }
+                10 => {
+                    if let Some(enabled) = self.early_startup {
+                        self.update_startup(if enabled { "disable" } else { "enable" });
+                    } else {
+                        self.update_startup("status");
+                    }
+                }
+                11 => {
+                    self.settings.overlay_position = (self.settings.overlay_position + 1) % 4;
+                    self.save();
+                }
+                _ => {}
+            }
+            self.invalidate(area);
+        } else {
+            if let Some(i) = OUTPUTS.iter().position(|output| *output == area) {
+                if self.settings.devices[i].is_some() {
+                    self.switch(i, true);
+                } else {
+                    self.open_settings();
+                    self.repaint();
+                }
+            } else if area == MUTE {
+                self.toggle_mute();
+            } else if area == MIC_MUTE {
+                self.toggle_mic();
+            } else if area == MIC_B2 {
+                self.toggle_b2(self.settings.mic_strip);
+            } else if area == CABLE_B2 {
+                self.toggle_b2(CABLE_STRIP);
+            }
+        }
+    }
+    fn slider(&mut self, x: i32) {
+        self.set_volume(model::waveform_percent(x, WAVE.0, WAVE.2));
     }
 }
+
+fn mix(a: u32, b: u32, count: u32, total: u32) -> u32 {
+    let channel = |shift: u32| {
+        ((((a >> shift) & 255) * (total - count) + ((b >> shift) & 255) * count) / total) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+impl Canvas {
+    fn panel(&self, app: &App, area: Area, active: bool, enabled: bool) {
+        let Area(x, y, w, h) = area;
+        let hover = enabled && app.hovered == Some(area);
+        let phase = if enabled && app.pressed == Some(area) {
+            app.release_start.map_or(6, |start| {
+                6u32.saturating_sub((start.elapsed().as_millis() / 17) as u32)
+            })
+        } else {
+            0
+        };
+        let inset = (phase / 3) as i32;
+        let face = if active {
+            0x12304d
+        } else if hover {
+            0x232d3e
+        } else {
+            CARD
+        };
+        let edge = if hover || active { 0x4779ac } else { BORDER };
+        self.rounded(
+            x + inset,
+            y + inset,
+            w - 2 * inset,
+            h - 2 * inset,
+            14,
+            mix(face, 0x102e51, phase, 6),
+            mix(edge, BLUE, phase, 6),
+        );
+    }
+    fn action(&self, app: &App, area: Area, title: &str, active: bool, enabled: bool) {
+        self.panel(app, area, active, enabled);
+        let Area(x, y, w, h) = area;
+        self.text(
+            x + 12,
+            y,
+            w - 19,
+            h,
+            title,
+            15,
+            if !enabled {
+                SUB
+            } else if active {
+                BLUE
+            } else {
+                FG
+            },
+            true,
+        );
+    }
+    fn waveform(&self, area: Area, volume: u32, muted: bool, cursor: Option<i32>) {
+        const BARS: usize = 96;
+        const HEIGHTS: [i32; BARS] = wave_heights();
+        let Area(x, y, w, h) = area;
+        let cursor = cursor.map(|value| value - x);
+        for (i, height) in HEIGHTS.into_iter().enumerate() {
+            let left = i as i32 * w / BARS as i32;
+            let right = (i as i32 + 1) * w / BARS as i32;
+            let width = (right - left - 2).max(1);
+            let bar = (height * h / 100).max(2);
+            let top = y + (h - bar) / 2;
+            let band = i as u32 * 15 / (BARS - 1) as u32;
+            let inactive = if muted { 0x273141 } else { 0x28384e };
+            let lit = !muted && (left + 1) * 100 < volume as i32 * w;
+            let hover = cursor.is_some_and(|p| (left - p).abs() <= w / 30);
+            let color = if lit {
+                mix(0x2362f3, 0x47c5ff, band, 15)
+            } else {
+                inactive
+            };
+            if lit {
+                self.fill(x + left - 1, top - 1, width + 2, bar + 2, 0x132d52);
+            }
+            self.fill(
+                x + left,
+                top,
+                width,
+                bar,
+                if hover {
+                    mix(color, 0xc1e6ff, 1, 3)
+                } else {
+                    color
+                },
+            );
+            if lit && bar >= 8 {
+                self.fill(x + left, top, width, 2, mix(color, 0xe0f4ff, 1, 3));
+            }
+        }
+    }
+}
+
+const fn wave_heights() -> [i32; 96] {
+    let envelopes = [18, 50, 28, 82, 38, 100, 22, 68, 40, 92, 33, 63, 20];
+    let mut heights = [0; 96];
+    let mut i = 0;
+    let mut seed = 5753u32;
+    while i < heights.len() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let segment = i / 8;
+        let ratio = (i % 8) as i32;
+        let envelope = (envelopes[segment] * (8 - ratio) + envelopes[segment + 1] * ratio) / 8;
+        heights[i] = 8 + envelope * (45 + ((seed >> 22) % 56) as i32) / 100;
+        i += 1;
+    }
+    heights
+}
+
 fn draw_main(c: &Canvas, a: &App) {
     c.fill(0, 0, W, H, BG);
-    c.rounded(26, 23, 32, 32, 16, 0x203b57, 0x436e99);
-    c.rounded(36, 33, 12, 12, 12, BLUE, BLUE);
-    c.text(70, 22, 300, 34, "Knob", 28, FG, true);
-    c.button(
-        432,
-        24,
-        82,
-        34,
-        if a.settings_page { "Back" } else { "Settings" },
-        a.settings_page,
+    c.rounded(28, 20, 34, 34, 13, 0x172e4c, 0x2b61a0);
+    c.fill(37, 35, 3, 6, BLUE);
+    c.fill(43, 29, 3, 18, BLUE);
+    c.fill(49, 33, 3, 10, BLUE);
+    c.text(
+        76,
+        16,
+        500,
+        44,
+        if a.keybinds_page {
+            "Keybinds"
+        } else if a.settings_page {
+            "Settings"
+        } else {
+            "Knob"
+        },
+        28,
+        FG,
+        true,
     );
-    if a.settings_page {
-        c.text(30, 75, 480, 22, "PREFERRED OUTPUTS · WDM", 11, SUB, true);
-        for i in 0..2 {
-            let y = 96 + i as i32 * 50;
-            c.rounded(26, y, 488, 42, 12, CARD, BORDER);
-            c.text(40, y, 82, 42, ["Primary", "Secondary"][i], 13, SUB, true);
-            c.text(
-                132,
-                y,
-                350,
-                42,
-                a.settings.devices[i]
-                    .as_ref()
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("Choose device…"),
-                15,
-                FG,
-                false,
-            );
-            c.text(488, y, 20, 42, "›", 22, BLUE, true);
-        }
-        c.setting_toggle(202, "Automatic failover", a.settings.auto);
-        c.setting_toggle(237, "Restore preferred output", a.settings.restore);
-        c.setting_toggle(272, "Capture media volume keys", a.settings.media);
-        c.setting(
-            307,
-            "Output switch hotkey",
-            &format!(
-                "Ctrl + Alt + {}",
-                ["S", "K", "J"][a.settings.hotkey as usize]
-            ),
-        );
-        c.setting(
-            342,
-            "Volume step",
-            &format!("{}%  ·  Click to change", a.settings.step),
-        );
-        c.setting(
-            377,
-            "Microphone input",
-            &format!("Hardware input {}", a.settings.mic_strip + 1),
-        );
-        c.text(30, 412, 240, 30, "Noise gate preset", 15, FG, false);
+    c.action(
+        a,
+        NAV,
+        if a.settings_page { "Back" } else { "Settings" },
+        false,
+        true,
+    );
+    c.action(a, MINIMIZE, "–", false, true);
+    c.action(a, CLOSE, "×", false, true);
+    c.fill(28, 72, 804, 1, BORDER);
+    if a.keybinds_page {
         c.text(
-            310,
-            412,
-            88,
             30,
-            &format!(
-                "{:.1}{}",
-                a.gate,
-                if a.settings.gate.is_some() {
-                    " · saved"
-                } else {
-                    ""
-                }
-            ),
-            13,
+            85,
+            802,
+            42,
+            "Single keys may interrupt typing or gaming. Press Esc to cancel recording.",
+            14,
             SUB,
             false,
         );
-        c.button(410, 413, 46, 28, "−", false);
-        c.button(464, 413, 46, 28, "+", false);
-        c.setting_toggle(447, "Start Banana automatically", a.settings.launch);
-        c.setting_toggle(
-            482,
-            "Start Spotify after Banana (login)",
-            a.settings.spotify,
-        );
-        if let Some(enabled) = a.early_startup {
-            c.setting_toggle(517, "Early startup", enabled);
-        } else {
-            c.setting(517, "Early startup", "Click to enable");
+        for (i, title) in BIND_NAMES.iter().enumerate() {
+            let Area(_, y, _, _) = binding_row(i);
+            c.text(30, y, 280, 46, title, 18, FG, true);
+            let binding = a.settings.bindings[i];
+            let label = if a.recording == Some(i) {
+                "Press shortcut…".into()
+            } else if let Some(b) = binding {
+                let label = binding_text(b);
+                if b.modifiers == 0 {
+                    format!("{label}  ·  Global single key")
+                } else if !a.hotkeys_ok[i] && a.recording.is_none() {
+                    format!("{label}  ·  Unavailable")
+                } else {
+                    label
+                }
+            } else {
+                "Record shortcut".into()
+            };
+            c.action(a, binding_row(i), &label, a.recording == Some(i), true);
+            c.action(a, clear_row(i), "Clear", false, binding.is_some());
+        }
+    } else if a.settings_page {
+        c.text(30, 88, 460, 42, "Audio and startup", 20, FG, true);
+        c.action(a, KEYBINDS, "Keybinds", false, true);
+        for (i, label) in SETTINGS_LABELS.iter().enumerate() {
+            let area = setting_row(i);
+            let Area(x, y, _, h) = area;
+            c.panel(a, area, false, true);
+            c.text(x + 13, y, 185, h, label, 14, FG, true);
+            let state = match i {
+                2 => Some(a.settings.auto),
+                3 => Some(a.settings.restore),
+                4 => Some(a.settings.media),
+                8 => Some(a.settings.launch),
+                9 => Some(a.settings.spotify),
+                10 => a.early_startup,
+                _ => None,
+            };
+            if a.startup_job.is_some() && i == 10 {
+                c.text(x + 202, y, 180, h, "Checking…", 13, SUB, false);
+            } else if let Some(on) = state {
+                c.toggle(x + 335, y + 13, on);
+            } else if i == 7 {
+                c.text(x + 203, y, 64, h, &format!("{:.1}", a.gate), 14, BLUE, true);
+                c.text(x + 277, y, 100, h, "−        +", 18, FG, true);
+            } else {
+                let value = match i {
+                    0 | 1 => a.settings.devices[i]
+                        .as_ref()
+                        .map_or("Choose device…".into(), |d| d.name.clone()),
+                    5 => format!("{}%", a.settings.step),
+                    6 => format!("Hardware input {}", a.settings.mic_strip + 1),
+                    10 => "Refresh task status".into(),
+                    11 => ["Bottom right", "Bottom left", "Top right", "Top left"]
+                        [a.settings.overlay_position as usize]
+                        .into(),
+                    _ => String::new(),
+                };
+                c.text(x + 202, y, 180, h, &value, 14, BLUE, true);
+            }
         }
     } else {
-        c.text(28, 78, 480, 24, "OUTPUT DEVICES", 11, SUB, true);
-        for i in 0..2 {
-            let x = 26 + i as i32 * 248;
-            let on = a.active == Some(i) && a.available[i];
-            let pending = a.pending.is_some_and(|p| p.0 == i);
-            c.rounded(
-                x,
-                106,
-                240,
-                118,
-                16,
-                if on { 0x152b40 } else { CARD },
-                if on { BLUE } else { BORDER },
-            );
-            c.rounded(
-                x + 14,
-                120,
-                30,
-                30,
-                10,
-                if on { 0x254b70 } else { 0x2a313d },
-                if on { 0x254b70 } else { 0x2a313d },
-            );
+        for (i, area) in OUTPUTS.into_iter().enumerate() {
+            let Area(x, y, _, _) = area;
+            let active = a.active == Some(i) && a.available[i];
+            let saved = a.settings.devices[i].as_ref();
+            let switching = a.pending.is_some_and(|(target, _)| target == i);
+            let (state, color) = if switching {
+                ("Switching…", BLUE)
+            } else if active {
+                ("●  Active", GREEN)
+            } else if a.available[i] {
+                ("●  Standby", BLUE)
+            } else if saved.is_some() {
+                ("○  Disconnected", RED)
+            } else {
+                ("Configure in Settings", SUB)
+            };
+            c.panel(a, area, active, a.available[i] || saved.is_none());
             c.text(
-                x + 23,
-                120,
-                20,
-                30,
-                if i == 0 { "1" } else { "2" },
-                15,
-                if on { BLUE } else { SUB },
-                true,
-            );
-            c.text(
-                x + 55,
-                121,
-                173,
+                x + 18,
+                y + 9,
+                350,
                 22,
-                ["Primary", "Secondary"][i],
-                14,
+                ["Primary output", "Secondary output"][i],
+                13,
                 SUB,
                 true,
             );
             c.text(
-                x + 14,
-                160,
-                211,
-                25,
-                a.settings.devices[i]
-                    .as_ref()
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("Choose output"),
-                18,
+                x + 18,
+                y + 32,
+                355,
+                36,
+                saved.map_or("Choose output", |d| d.name.as_str()),
+                22,
                 FG,
                 true,
             );
-            c.text(
-                x + 14,
-                190,
-                210,
-                24,
-                if pending {
-                    "Switching…"
-                } else if on {
-                    "●  Active"
-                } else if a.settings.devices[i].is_none() {
-                    "Click to configure"
-                } else if a.available[i] {
-                    "●  Standby"
-                } else {
-                    "○  Disconnected"
-                },
-                13,
-                if on {
-                    GREEN
-                } else if a.settings.devices[i].is_some() && !a.available[i] {
-                    RED
-                } else {
-                    SUB
-                },
-                false,
-            );
+            c.text(x + 18, y + 71, 355, 22, state, 13, color, true);
         }
-        c.rounded(26, 242, 488, 128, 17, CARD, BORDER);
-        c.text(44, 254, 290, 35, "Master volume", 20, FG, true);
-        c.text(44, 286, 220, 22, "Voicemeeter A1", 12, SUB, false);
+        c.rounded(28, 207, 804, 178, 16, CARD, BORDER);
+        c.text(48, 217, 360, 34, "Master volume", 22, FG, true);
         c.text(
-            312,
-            252,
-            101,
             48,
-            &format!("{}%", if a.muted { 0 } else { a.volume }),
-            34,
-            BLUE,
+            250,
+            360,
+            20,
+            if a.muted {
+                "Voicemeeter A1  ·  Muted"
+            } else {
+                "Voicemeeter A1"
+            },
+            13,
+            SUB,
+            false,
+        );
+        let percent = if a.a1_known {
+            format!("{}%", a.volume)
+        } else {
+            "—".into()
+        };
+        c.text(
+            568,
+            213,
+            120,
+            54,
+            &percent,
+            37,
+            if a.muted { SUB } else { BLUE },
             true,
         );
-        c.button(
-            430,
-            263,
-            70,
-            32,
+        c.action(
+            a,
+            MUTE,
             if a.muted { "Unmute" } else { "Mute" },
             a.muted,
+            a.connected && a.a1_known,
         );
-        c.bar(44, 331, 452, if a.muted { 0 } else { a.volume });
-        c.rounded(26, 386, 488, 74, 16, CARD, BORDER);
-        c.text(44, 392, 330, 29, "Microphone", 19, FG, true);
+        c.waveform(
+            WAVE,
+            if a.a1_known { a.volume } else { 0 },
+            a.muted,
+            a.cursor_wave,
+        );
+        c.rounded(28, 397, 395, 77, 16, CARD, BORDER);
+        c.rounded(437, 397, 395, 77, 16, CARD, BORDER);
+        c.text(46, 403, 167, 30, "Microphone", 19, FG, true);
         c.text(
-            44,
-            423,
-            325,
-            22,
+            46,
+            433,
+            170,
+            25,
             &format!("Input {}  ·  Gate {:.1}", a.settings.mic_strip + 1, a.gate),
             13,
             SUB,
             false,
         );
-        c.b2_toggle(315, 411, a.mic_b2);
-        c.button(
-            403,
-            404,
-            97,
-            37,
+        c.action(a, MIC_B2, "B2", a.mic_b2 == Some(true), a.mic_b2.is_some());
+        c.action(
+            a,
+            MIC_MUTE,
             if a.mic_muted { "Unmute" } else { "Mute" },
             a.mic_muted,
+            a.connected,
         );
-        c.rounded(26, 474, 488, 68, 16, CARD, BORDER);
-        c.text(44, 481, 330, 28, "Spotify", 19, FG, true);
+        c.text(455, 403, 240, 30, "Spotify", 19, FG, true);
         c.text(
-            44,
-            509,
-            325,
-            22,
+            455,
+            433,
+            255,
+            25,
             "VB-CABLE · Hardware input 3",
             13,
             SUB,
             false,
         );
-        c.b2_toggle(432, 497, a.cable_b2);
+        c.action(
+            a,
+            CABLE_B2,
+            "B2",
+            a.cable_b2 == Some(true),
+            a.cable_b2.is_some(),
+        );
     }
-    c.fill(26, 558, 488, 1, BORDER);
     c.rounded(
-        29,
-        573,
+        30,
+        490,
         8,
         8,
         8,
         if a.connected { GREEN } else { RED },
         if a.connected { GREEN } else { RED },
     );
-    c.text(44, 564, 352, 26, &a.status, 12, SUB, false);
-    let label = if !a.hotkey_ok {
-        "Hotkey unavailable".into()
-    } else if a.connected && a.settings.media && a.hook.is_null() {
-        "Media hook unavailable".into()
-    } else {
-        format!("Ctrl+Alt+{}", ["S", "K", "J"][a.settings.hotkey as usize])
-    };
-    c.text(396, 564, 125, 26, &label, 11, SUB, false);
+    c.text(48, 479, 782, 28, &a.status, 12, SUB, false);
 }
+
 fn draw_overlay(c: &Canvas, a: &App) {
-    c.fill(0, 0, 300, 94, BG);
-    c.rounded(2, 2, 296, 90, 14, CARD, BORDER);
-    c.text(16, 10, 208, 26, &a.overlay_label, 14, FG, true);
+    c.fill(0, 0, OVERLAY_W, OVERLAY_H, BG);
+    c.rounded(0, 0, OVERLAY_W, OVERLAY_H, 19, 0x151d2a, 0x36557c);
     c.text(
-        233,
-        9,
-        56,
-        28,
-        &format!("{}%", if a.muted { 0 } else { a.volume }),
-        19,
+        17,
+        10,
+        27,
+        32,
+        if a.muted { "⊘" } else { "◖))" },
+        17,
         BLUE,
         true,
     );
-    c.bar(18, 48, 264, if a.muted { 0 } else { a.volume });
     c.text(
-        18,
-        62,
-        265,
-        23,
-        if a.muted { "Muted" } else { "Master volume" },
-        11,
-        SUB,
-        false,
+        51,
+        9,
+        174,
+        34,
+        if a.muted { "Muted" } else { &a.overlay_label },
+        15,
+        FG,
+        true,
     );
+    c.text(
+        244,
+        5,
+        83,
+        44,
+        &format!("{}%", a.volume),
+        29,
+        if a.muted { SUB } else { BLUE },
+        true,
+    );
+    c.waveform(Area(18, 47, 300, 48), a.volume, a.muted, None);
+}
+
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    prior: HGDIOBJ,
+    size: (i32, i32),
+}
+impl Surface {
+    unsafe fn create(dc: HDC, w: i32, h: i32) -> Option<Self> {
+        let mem = CreateCompatibleDC(dc);
+        if mem.is_null() {
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(dc, w, h);
+        if bitmap.is_null() {
+            DeleteDC(mem);
+            return None;
+        }
+        let prior = SelectObject(mem, bitmap);
+        Some(Self {
+            dc: mem,
+            bitmap,
+            prior,
+            size: (w, h),
+        })
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.prior);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+thread_local! {
+    static SURFACES: RefCell<[Option<Surface>;2]> = const { RefCell::new([None,None]) };
 }
 unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(window, &mut ps);
-    let mut r: RECT = std::mem::zeroed();
-    GetClientRect(window, &mut r);
-    let w = r.right.max(1);
-    let h = r.bottom.max(1);
-    let mem = CreateCompatibleDC(dc);
-    let bitmap = CreateCompatibleBitmap(dc, w, h);
-    if !mem.is_null() && !bitmap.is_null() {
-        let old = SelectObject(mem, bitmap);
-        let c = Canvas {
-            dc: mem,
-            sx: w as f32 / (if overlay { 300 } else { W }) as f32,
-            sy: h as f32 / (if overlay { 94 } else { H }) as f32,
-        };
-        if let Some(a) = a {
-            if overlay {
-                draw_overlay(&c, a)
-            } else {
-                draw_main(&c, a)
+    if !dc.is_null() && IsWindowVisible(window) != 0 && IsIconic(window) == 0 {
+        let mut r: RECT = std::mem::zeroed();
+        GetClientRect(window, &mut r);
+        let w = r.right.max(1);
+        let h = r.bottom.max(1);
+        SURFACES.with(|buffers| {
+            let mut buffers = buffers.borrow_mut();
+            let buffer = &mut buffers[usize::from(overlay)];
+            let fresh = buffer.as_ref().is_none_or(|s| s.size != (w, h));
+            if fresh {
+                *buffer = Surface::create(dc, w, h);
             }
-        } else {
-            c.fill(0, 0, W, H, BG);
-        }
-        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-    }
-    if !bitmap.is_null() {
-        DeleteObject(bitmap);
-    }
-    if !mem.is_null() {
-        DeleteDC(mem);
+            let draw_dc = buffer.as_ref().map_or(dc, |surface| surface.dc);
+            let c = Canvas {
+                dc: draw_dc,
+                sx: w as f32 / (if overlay { OVERLAY_W } else { W }) as f32,
+                sy: h as f32 / (if overlay { OVERLAY_H } else { H }) as f32,
+            };
+            let dirty = ps.rcPaint;
+            if let Some(a) = a {
+                if !fresh {
+                    IntersectClipRect(draw_dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+                }
+                if overlay {
+                    draw_overlay(&c, a);
+                } else {
+                    draw_main(&c, a);
+                }
+                if !fresh {
+                    SelectClipRgn(draw_dc, null_mut());
+                }
+            } else if fresh {
+                c.fill(0, 0, W, H, BG);
+            }
+            if let Some(surface) = buffer {
+                BitBlt(
+                    dc,
+                    dirty.left,
+                    dirty.top,
+                    dirty.right - dirty.left,
+                    dirty.bottom - dirty.top,
+                    surface.dc,
+                    dirty.left,
+                    dirty.top,
+                    SRCCOPY,
+                );
+            }
+        });
     }
     EndPaint(window, &ps);
 }
-unsafe fn coords(window: HWND, l: LPARAM) -> (i32, i32) {
+fn screen_point(l: LPARAM) -> POINT {
+    POINT {
+        x: (l as u16 as i16) as i32,
+        y: ((l >> 16) as u16 as i16) as i32,
+    }
+}
+unsafe fn logical_point(window: HWND, point: POINT) -> (i32, i32) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(window, &mut r);
-    let x = (l as u16 as i16) as i32;
-    let y = ((l >> 16) as u16 as i16) as i32;
-    (x * W / r.right.max(1), y * H / r.bottom.max(1))
+    (point.x * W / r.right.max(1), point.y * H / r.bottom.max(1))
+}
+unsafe fn coords(window: HWND, l: LPARAM) -> (i32, i32) {
+    logical_point(window, screen_point(l))
 }
 unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_ERASEBKGND {
         return 1;
+    }
+    if (msg == WM_SHOWWINDOW && w == 0) || (msg == WM_SIZE && w == SIZE_MINIMIZED as usize) {
+        SURFACES.with(|s| s.borrow_mut()[0].take());
+    }
+    if msg == WM_GETMINMAXINFO {
+        let info = &mut *(l as *mut MINMAXINFO);
+        let dpi = GetDpiForWindow(window).max(96) as i32;
+        info.ptMinTrackSize.x = 610 * dpi / 96;
+        info.ptMinTrackSize.y = 365 * dpi / 96;
+        return 0;
+    }
+    if msg == WM_NCCALCSIZE {
+        if w != 0 && IsZoomed(window) != 0 {
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                (*(l as *mut NCCALCSIZE_PARAMS)).rgrc[0] = info.rcWork;
+            }
+        }
+        return 0;
+    }
+    if msg == WM_NCHITTEST {
+        let mut point = screen_point(l);
+        ScreenToClient(window, &mut point);
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(window, &mut client);
+        let border = (5 * GetDpiForWindow(window) as i32 / 96).max(4);
+        if IsZoomed(window) == 0 {
+            let left = point.x < border;
+            let right = point.x >= client.right - border;
+            let top = point.y < border;
+            let bottom = point.y >= client.bottom - border;
+            match (left, right, top, bottom) {
+                (true, _, true, _) => return HTTOPLEFT as isize,
+                (_, true, true, _) => return HTTOPRIGHT as isize,
+                (true, _, _, true) => return HTBOTTOMLEFT as isize,
+                (_, true, _, true) => return HTBOTTOMRIGHT as isize,
+                (true, _, _, _) => return HTLEFT as isize,
+                (_, true, _, _) => return HTRIGHT as isize,
+                (_, _, true, _) => return HTTOP as isize,
+                (_, _, _, true) => return HTBOTTOM as isize,
+                _ => {}
+            }
+        }
+        let x = point.x * W / client.right.max(1);
+        let y = point.y * H / client.bottom.max(1);
+        return if y < 72 && ![NAV, MINIMIZE, CLOSE].iter().any(|a| a.contains(x, y)) {
+            HTCAPTION
+        } else {
+            HTCLIENT
+        } as isize;
     }
     if msg == WM_DESTROY {
         PostQuitMessage(0);
         return 0;
     }
     if msg == WM_DPICHANGED {
+        GDI.with(|g| {
+            g.borrow_mut().fonts.drain().for_each(|(_, f)| {
+                DeleteObject(f);
+            })
+        });
         let r = &*(l as *const RECT);
         SetWindowPos(
             window,
@@ -1431,6 +2061,19 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             WM_TIMER => match w {
                 HEALTH => a.check(),
+                VOLUME_TIMER => a.audio_tick(),
+                RELEASE_TIMER => {
+                    if let Some(area) = a.pressed {
+                        a.invalidate(area);
+                    }
+                    if a.release_start
+                        .is_none_or(|start| start.elapsed() >= Duration::from_millis(102))
+                    {
+                        a.pressed = None;
+                        a.release_start = None;
+                        KillTimer(window, RELEASE_TIMER);
+                    }
+                }
                 DEBOUNCE => {
                     KillTimer(window, DEBOUNCE);
                     a.refresh_devices();
@@ -1443,25 +2086,25 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 OVERLAY_TIMER => {
                     if let Some(start) = a.overlay_start {
                         let elapsed = start.elapsed().as_millis();
-                        if elapsed >= 1550 {
+                        if elapsed >= 1500 {
                             KillTimer(window, OVERLAY_TIMER);
                             ShowWindow(a.overlay, SW_HIDE);
                             a.overlay_start = None;
-                        } else if elapsed < 110 {
+                        } else if a.overlay_fading_in && elapsed < 110 {
                             SetLayeredWindowAttributes(
                                 a.overlay,
                                 0,
                                 (elapsed * 255 / 110) as u8,
                                 LWA_ALPHA,
                             );
-                        } else if elapsed < 1370 {
+                        } else if elapsed < 1360 {
                             SetLayeredWindowAttributes(a.overlay, 0, 255, LWA_ALPHA);
-                            SetTimer(window, OVERLAY_TIMER, (1370 - elapsed).max(1) as u32, None);
+                            SetTimer(window, OVERLAY_TIMER, (1360 - elapsed).max(1) as u32, None);
                         } else {
                             SetLayeredWindowAttributes(
                                 a.overlay,
                                 0,
-                                ((1550 - elapsed) * 255 / 180) as u8,
+                                ((1500 - elapsed) * 255 / 140) as u8,
                                 LWA_ALPHA,
                             );
                             SetTimer(window, OVERLAY_TIMER, 16, None);
@@ -1474,42 +2117,102 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 SetTimer(window, DEBOUNCE, 550, None);
             }
             MEDIA => a.media_key(w as u32),
-            WM_HOTKEY if w == HOTKEY_ID as usize => a.toggle_output(),
+            STARTUP_RESULT => a.startup_result(),
+            WM_HOTKEY if a.recording.is_none() => match w as i32 - HOTKEY_ID {
+                0 => a.step_volume(1),
+                1 => a.step_volume(-1),
+                2 => a.toggle_mute(),
+                3 => a.toggle_visibility(),
+                4 => a.toggle_output(),
+                _ => {}
+            },
             WM_LBUTTONDOWN => {
                 let (x, y) = coords(window, l);
                 a.click(x, y);
             }
             WM_MOUSEMOVE => {
+                let (x, y) = coords(window, l);
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                a.point(x, y);
                 if a.dragging {
-                    a.slider(coords(window, l).0);
+                    a.slider(x);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if !a.dragging {
+                    a.leave();
                 }
             }
             WM_LBUTTONUP => {
+                let (x, y) = coords(window, l);
                 if a.dragging {
                     a.dragging = false;
+                    a.slider(x);
+                    a.point(x, y);
                     ReleaseCapture();
+                } else if let Some(area) = a.pressed.filter(|_| a.release_start.is_none()) {
+                    ReleaseCapture();
+                    a.release_start = Some(Instant::now());
+                    SetTimer(window, RELEASE_TIMER, 16, None);
+                    if a.hit(x, y) == Some(area) {
+                        a.click_action(area, x);
+                    }
                 }
             }
-            WM_CAPTURECHANGED => a.dragging = false,
+            WM_CAPTURECHANGED => {
+                a.dragging = false;
+                a.leave();
+                if let Some(area) = a.pressed.take() {
+                    a.invalidate(area);
+                }
+            }
+            WM_MOUSEWHEEL => {
+                let mut point = screen_point(l);
+                ScreenToClient(window, &mut point);
+                let (x, y) = logical_point(window, point);
+                if !a.settings_page && WAVE.contains(x, y) {
+                    let delta = (w >> 16) as i16 as i32;
+                    a.wheel_delta += delta;
+                    let steps = a.wheel_delta / 120;
+                    a.wheel_delta %= 120;
+                    if steps != 0 {
+                        a.step_volume(steps);
+                    }
+                }
+            }
+            WM_KILLFOCUS => {
+                a.cancel_recording();
+                a.repaint();
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN if a.recording.is_some() => {
+                // The Record button itself must not become the binding on key repeat.
+                if l & (1 << 30) == 0 {
+                    a.finish_binding(w as u32);
+                }
+            }
             WM_KEYDOWN => match w as u32 {
                 0x1b => {
-                    if a.settings_page {
+                    if a.keybinds_page {
+                        a.keybinds_page = false;
+                    } else if a.settings_page {
                         a.settings_page = false;
                     } else if a.tray_ok {
                         ShowWindow(window, SW_HIDE);
                     }
                     a.repaint();
                 }
-                0x25 => {
-                    a.set_volume(a.volume.saturating_sub(a.settings.step), false);
-                }
-                0x27 => {
-                    a.set_volume((a.volume + a.settings.step).min(100), false);
-                }
-                0x31 => a.switch(0, true),
-                0x32 => a.switch(1, true),
-                0x4d => a.toggle_mute(false),
-                0x49 => a.toggle_mic(),
+                0x25 if !a.settings_page => a.step_volume(-1),
+                0x27 if !a.settings_page => a.step_volume(1),
+                0x31 if !a.settings_page => a.switch(0, true),
+                0x32 if !a.settings_page => a.switch(1, true),
+                0x4d if !a.settings_page && l & (1 << 30) == 0 => a.toggle_mute(),
+                0x49 if !a.settings_page && l & (1 << 30) == 0 => a.toggle_mic(),
                 _ => {}
             },
             TRAY => match l as u32 {
@@ -1534,6 +2237,11 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 unsafe extern "system" fn overlay_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_SHOWWINDOW if w == 0 => {
+            SURFACES.with(|s| s.borrow_mut()[1].take());
+            DefWindowProcW(window, msg, w, l)
+        }
+        WM_NCHITTEST => HTTRANSPARENT as isize,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_PAINT => {
             APP.with(|s| {
@@ -1624,14 +2332,13 @@ pub fn run() {
         wc.lpszClassName = overlay_class.as_ptr();
         RegisterClassW(&wc);
         let dpi = GetDpiForSystem().max(96);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut rect = RECT {
+        let style = WS_OVERLAPPEDWINDOW;
+        let rect = RECT {
             left: 0,
             top: 0,
             right: W * dpi as i32 / 96,
             bottom: H * dpi as i32 / 96,
         };
-        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -1650,15 +2357,22 @@ pub fn run() {
             CloseHandle(mutex);
             return;
         }
+        let no_border = 0xfffffffeu32;
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR as u32,
+            (&no_border as *const u32).cast(),
+            4,
+        );
         let overlay = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             overlay_class.as_ptr(),
             wide("Knob volume").as_ptr(),
             WS_POPUP,
             0,
             0,
-            300,
-            94,
+            OVERLAY_W,
+            OVERLAY_H,
             null_mut(),
             null_mut(),
             instance,
@@ -1666,7 +2380,7 @@ pub fn run() {
         );
         let mut app = App::new(window, overlay, icon, background, settings, audio);
         HOOK_TARGET.store(window as isize, Ordering::Release);
-        app.register_hotkey();
+        app.register_hotkeys();
         app.add_tray();
         APP.with(|s| *s.borrow_mut() = Some(app));
         APP.with(|s| {
@@ -1692,5 +2406,41 @@ pub fn run() {
             DestroyWindow(window);
         }
         CloseHandle(mutex);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::DEFAULT_BINDINGS;
+
+    #[test]
+    fn native_default_hotkeys_register() {
+        for (i, binding) in DEFAULT_BINDINGS.into_iter().enumerate() {
+            let binding = binding.unwrap();
+            let id = HOTKEY_ID + i as i32;
+            let flags = binding.modifiers | if i >= 2 { MOD_NOREPEAT } else { 0 };
+            unsafe {
+                assert_ne!(
+                    RegisterHotKey(null_mut(), id, flags, binding.key),
+                    0,
+                    "{}",
+                    BIND_NAMES[i]
+                );
+                assert_ne!(UnregisterHotKey(null_mut(), id), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn waveform_entire_rectangle_is_a_hit_target() {
+        let Area(x, y, w, h) = WAVE;
+        for dx in 0..w {
+            assert!(WAVE.contains(x + dx, y));
+            assert!(WAVE.contains(x + dx, y + h - 1));
+        }
+        assert!(!WAVE.contains(x + w, y));
+        assert!(!WAVE.contains(x, y + h));
+        assert_eq!(model::waveform_percent(x + w - 1, x, w), 100);
     }
 }

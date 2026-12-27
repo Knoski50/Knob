@@ -5,6 +5,40 @@ pub struct Device {
     pub name: String,
     pub id: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub modifiers: u32,
+    pub key: u32,
+}
+
+impl Binding {
+    pub const fn new(modifiers: u32, key: u32) -> Self {
+        Self { modifiers, key }
+    }
+}
+
+pub const DEFAULT_BINDINGS: [Option<Binding>; 5] = [
+    Some(Binding::new(1, 0x6b)),
+    Some(Binding::new(1, 0x6d)),
+    Some(Binding::new(1, 0x60)),
+    Some(Binding::new(1, b'K' as u32)),
+    Some(Binding::new(3, b'S' as u32)),
+];
+
+pub fn waveform_percent(x: i32, left: i32, width: i32) -> u32 {
+    ((x - left).clamp(0, width - 1) * 100 + (width - 1) / 2) as u32 / (width - 1) as u32
+}
+
+fn parse_binding(value: &str) -> Option<Option<Binding>> {
+    if value == "off" {
+        return Some(None);
+    }
+    let (modifiers, key) = value.split_once(',')?;
+    let modifiers = modifiers.parse().ok()?;
+    let key = key.parse().ok()?;
+    (modifiers <= 15 && (1..=254).contains(&key)).then_some(Some(Binding::new(modifiers, key)))
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub devices: [Option<Device>; 2],
@@ -16,7 +50,8 @@ pub struct Settings {
     pub gate: Option<f32>,
     pub launch: bool,
     pub spotify: bool,
-    pub hotkey: u32,
+    pub bindings: [Option<Binding>; 5],
+    pub overlay_position: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -30,7 +65,8 @@ impl Default for Settings {
             gate: None,
             launch: true,
             spotify: false,
-            hotkey: 0,
+            bindings: DEFAULT_BINDINGS,
+            overlay_position: 0,
         }
     }
 }
@@ -64,6 +100,8 @@ impl Settings {
     pub fn load() -> Self {
         let mut s = Self::default();
         if let Ok(data) = fs::read_to_string(config_path()) {
+            let mut legacy_key = None;
+            let mut switch_migrated = false;
             for line in data.lines() {
                 let Some((key, value)) = line.split_once('=') else {
                     continue;
@@ -86,7 +124,10 @@ impl Settings {
                     "spotify" => s.spotify = value == "1",
                     "step" => s.step = value.parse::<u32>().unwrap_or(2).clamp(1, 10),
                     "mic_strip" => s.mic_strip = value.parse::<u32>().unwrap_or(0).min(2),
-                    "hotkey" => s.hotkey = value.parse::<u32>().unwrap_or(0).min(2),
+                    "hotkey" => legacy_key = value.parse::<usize>().ok().map(|v| v.min(2)),
+                    "overlay_position" => {
+                        s.overlay_position = value.parse::<u32>().unwrap_or(0).min(3)
+                    }
                     "gate" => {
                         s.gate = value
                             .parse::<f32>()
@@ -94,8 +135,22 @@ impl Settings {
                             .filter(|v| v.is_finite())
                             .map(|v| v.clamp(0., 10.))
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(index) = key
+                            .strip_prefix("bind")
+                            .and_then(|i| i.parse::<usize>().ok())
+                            .filter(|i| *i < s.bindings.len())
+                        {
+                            if let Some(binding) = parse_binding(value) {
+                                s.bindings[index] = binding;
+                                switch_migrated |= index == 4;
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some(key) = legacy_key.filter(|_| !switch_migrated) {
+                s.bindings[4] = Some(Binding::new(3, [b'S', b'K', b'J'][key] as u32));
             }
         }
         if s.devices[0]
@@ -110,9 +165,9 @@ impl Settings {
     pub fn save(&self) -> std::io::Result<()> {
         let path = config_path();
         fs::create_dir_all(path.parent().unwrap())?;
-        let mut data = format!("auto={}\nrestore={}\nmedia={}\nlaunch={}\nspotify={}\nstep={}\nmic_strip={}\nhotkey={}\ngate={}\n",
+        let mut data = format!("auto={}\nrestore={}\nmedia={}\nlaunch={}\nspotify={}\nstep={}\nmic_strip={}\noverlay_position={}\ngate={}\n",
             self.auto as u8,self.restore as u8,self.media as u8,self.launch as u8,self.spotify as u8,
-            self.step,self.mic_strip,self.hotkey,self.gate.map(|v|v.to_string()).unwrap_or_default());
+            self.step,self.mic_strip,self.overlay_position,self.gate.map(|v|v.to_string()).unwrap_or_default());
         for (i, d) in self.devices.iter().enumerate() {
             if let Some(d) = d {
                 data.push_str(&format!(
@@ -122,6 +177,11 @@ impl Settings {
                     encode(&d.name)
                 ));
             }
+        }
+        for (index, binding) in self.bindings.iter().enumerate() {
+            let value =
+                binding.map_or_else(|| "off".into(), |b| format!("{},{}", b.modifiers, b.key));
+            data.push_str(&format!("bind{index}={value}\n"));
         }
         let temporary = path.with_extension("tmp");
         fs::write(&temporary, data)?;
@@ -184,6 +244,23 @@ mod tests {
         assert_eq!(choose(0, None, [false, false], true, true), None);
         assert_eq!(choose(0, None, [true, true], false, true), None);
     }
+    #[test]
+    fn waveform_hit_mapping() {
+        assert_eq!(waveform_percent(-5, 20, 101), 0);
+        assert_eq!(waveform_percent(20, 20, 101), 0);
+        assert_eq!(waveform_percent(70, 20, 101), 50);
+        assert_eq!(waveform_percent(120, 20, 101), 100);
+        assert_eq!(waveform_percent(300, 20, 101), 100);
+    }
+
+    #[test]
+    fn binding_config() {
+        assert_eq!(parse_binding("off"), Some(None));
+        assert_eq!(parse_binding("7,107"), Some(Some(Binding::new(7, 107))));
+        assert_eq!(parse_binding("16,107"), None);
+        assert_eq!(parse_binding("0,0"), None);
+    }
+
     #[test]
     fn gains() {
         for p in 0..=100 {
