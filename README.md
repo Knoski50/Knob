@@ -44,7 +44,7 @@ The release executable is at `target\x86_64-pc-windows-msvc\release\knob.exe`. B
 
 ## Runtime and Windows smoke checks
 
-Knob uses native GDI, Core Audio device notifications and the Voicemeeter Remote DLL. A three-second health check handles reconnects and refreshes the SDK cache. During startup and output confirmation, Knob briefly checks readiness more frequently. The overlay paints and animates on demand. A1 output identity is based on SDK readback. Choose distinct WDM friendly names because Banana selects outputs by name.
+Knob uses Direct2D and DirectWrite for rendering, Core Audio device notifications and the Voicemeeter Remote DLL. A three-second health check handles reconnects and refreshes the SDK cache. During startup and output confirmation, Knob briefly checks readiness more frequently. The overlay paints and animates on demand. A1 output identity is based on SDK readback. Choose distinct WDM friendly names because Banana selects outputs by name.
 
 GitHub Actions exercises the routing and preferences unit tests, installer, migration and registration of the logon task, task launch, and single-instance enforcement. Check these separately on a Windows PC with Banana and the intended audio devices:
 

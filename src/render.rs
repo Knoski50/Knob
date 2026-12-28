@@ -242,3 +242,58 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetPixel, ReleaseDC, SelectObject,
+    };
+
+    #[test]
+    fn layered_renderer_draws_rounded_shapes_gradients_and_text() {
+        unsafe {
+            let screen = GetDC(null_mut());
+            assert!(!screen.is_null());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 96, 64);
+            ReleaseDC(null_mut(), screen);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let old = SelectObject(dc, bitmap);
+            let result = (|| -> Result<(u32, u32, u32, bool)> {
+                let mut renderer = Renderer::new(HWND(null_mut()), (96, 64), true)?;
+                renderer.prepare(HDC(dc), (96, 64))?;
+                let shape = D2D_RECT_F { left: 4.0, top: 4.0, right: 92.0, bottom: 34.0 };
+                renderer.begin(0);
+                renderer.rounded(shape, 10.0, 0x202020, 0x202020, 1.0);
+                let gradient = D2D_RECT_F { left: 12.0, top: 12.0, right: 84.0, bottom: 26.0 };
+                let brush = renderer.gradient(&gradient, 0xff0000, 0x0000ff)
+                    .expect("gradient brush");
+                renderer.fill_gradient(&gradient, &brush);
+                renderer.text(
+                    &D2D_RECT_F { left: 8.0, top: 35.0, right: 88.0, bottom: 63.0 },
+                    "Knob", 16.0, 0xffffff, true,
+                );
+                renderer.end()?;
+                let contains_text = (38..60)
+                    .any(|y| (8..54).any(|x| GetPixel(dc, x, y) & 0xffffff != 0));
+                Ok((
+                    GetPixel(dc, 4, 4) & 0xffffff,
+                    GetPixel(dc, 14, 20) & 0xffffff,
+                    GetPixel(dc, 82, 20) & 0xffffff,
+                    contains_text,
+                ))
+            })();
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            let (corner, left, right, contains_text) = result.expect("Direct2D draw");
+            assert_eq!(corner, 0);
+            assert!(left & 0xff > left >> 16);
+            assert!(right & 0xff < right >> 16);
+            assert!(contains_text, "DirectWrite output was empty");
+        }
+    }
+}
