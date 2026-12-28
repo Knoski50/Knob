@@ -5,6 +5,8 @@ mod model;
 #[cfg(windows)]
 mod remote;
 #[cfg(windows)]
+mod render;
+#[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod ui;

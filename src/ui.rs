@@ -2,16 +2,17 @@ use crate::{
     endpoints::{Endpoints, DEVICE_EVENT},
     model::{self, Binding, Device, Settings},
     remote::{wide, Connection, Remote},
+    render::Renderer,
     startup,
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
+use windows::Win32::{Foundation::HWND as RenderHwnd, Graphics::{Direct2D::Common::D2D_RECT_F, Gdi::HDC as RenderHdc}};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
@@ -1267,131 +1268,35 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     CallNextHookEx(null_mut(), code, w, l)
 }
-fn rgb(c: u32) -> u32 {
-    ((c & 0xff0000) >> 16) | (c & 0xff00) | ((c & 0xff) << 16)
-}
-#[derive(Default)]
-struct GdiCache {
-    brushes: HashMap<u32, HBRUSH>,
-    pens: HashMap<u32, HPEN>,
-    fonts: HashMap<(i32, bool), HFONT>,
-}
-impl Drop for GdiCache {
-    fn drop(&mut self) {
-        for handle in self
-            .brushes
-            .values()
-            .chain(self.pens.values())
-            .chain(self.fonts.values())
-        {
-            unsafe {
-                DeleteObject(*handle);
-            }
-        }
-    }
-}
-thread_local! { static GDI: RefCell<GdiCache> = RefCell::new(GdiCache::default()); }
-struct Canvas {
+struct Canvas<'a> {
     palette: Palette,
-    dc: HDC,
+    renderer: &'a Renderer,
     sx: f32,
     sy: f32,
     ox: i32,
     oy: i32,
 }
-impl Canvas {
-    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
-        RECT {
-            left: self.ox + (x as f32 * self.sx) as i32,
-            top: self.oy + (y as f32 * self.sy) as i32,
-            right: self.ox + ((x + w) as f32 * self.sx) as i32,
-            bottom: self.oy + ((y + h) as f32 * self.sy) as i32,
+impl Canvas<'_> {
+    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.ox as f32 + x as f32 * self.sx,
+            top: self.oy as f32 + y as f32 * self.sy,
+            right: self.ox as f32 + (x + w) as f32 * self.sx,
+            bottom: self.oy as f32 + (y + h) as f32 * self.sy,
         }
     }
-    fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
-        unsafe {
-            let b = GDI.with(|g| {
-                *g.borrow_mut()
-                    .brushes
-                    .entry(c)
-                    .or_insert_with(|| CreateSolidBrush(rgb(c)))
-            });
-            FillRect(self.dc, &self.rect(x, y, w, h), b);
-        }
+    fn fill(&self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        self.renderer.fill(&self.rect(x, y, w, h), color);
     }
-    fn rounded(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32, border: u32) {
-        unsafe {
-            let b = GDI.with(|g| {
-                *g.borrow_mut()
-                    .brushes
-                    .entry(c)
-                    .or_insert_with(|| CreateSolidBrush(rgb(c)))
-            });
-            let p = GDI.with(|g| {
-                *g.borrow_mut()
-                    .pens
-                    .entry(border)
-                    .or_insert_with(|| CreatePen(PS_SOLID, 1, rgb(border)))
-            });
-            let ob = SelectObject(self.dc, b);
-            let op = SelectObject(self.dc, p);
-            let a = self.rect(x, y, w, h);
-            RoundRect(
-                self.dc,
-                a.left,
-                a.top,
-                a.right,
-                a.bottom,
-                (r as f32 * self.sx) as i32,
-                (r as f32 * self.sy) as i32,
-            );
-            SelectObject(self.dc, ob);
-            SelectObject(self.dc, op);
-        }
+    fn rounded(&self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, border: u32) {
+        let radius = (r as f32 / 2.0).min(h as f32 / 2.0).min(11.0) * self.sx.min(self.sy);
+        self.renderer.rounded(
+            self.rect(x, y, w, h), radius, color, mix(color, border, 3, 4),
+            (0.8 * self.sx.min(self.sy)).max(0.65),
+        );
     }
-    fn text(&self, x: i32, y: i32, w: i32, h: i32, s: &str, size: i32, color: u32, bold: bool) {
-        unsafe {
-            let pixels = ((size as f32 * self.sy) as i32).max(1);
-            let f = GDI.with(|g| {
-                let mut g = g.borrow_mut();
-                if g.fonts.len() >= 96 && !g.fonts.contains_key(&(pixels, bold)) {
-                    for (_, font) in g.fonts.drain() {
-                        DeleteObject(font);
-                    }
-                }
-                *g.fonts.entry((pixels, bold)).or_insert_with(|| {
-                    CreateFontW(
-                        -pixels,
-                        0,
-                        0,
-                        0,
-                        if bold { 600 } else { 400 },
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET as u32,
-                        OUT_DEFAULT_PRECIS as u32,
-                        CLIP_DEFAULT_PRECIS as u32,
-                        ANTIALIASED_QUALITY as u32,
-                        DEFAULT_PITCH as u32,
-                        wide("Segoe UI").as_ptr(),
-                    )
-                })
-            });
-            let old = SelectObject(self.dc, f);
-            SetTextColor(self.dc, rgb(color));
-            SetBkMode(self.dc, TRANSPARENT as i32);
-            let mut rect = self.rect(x, y, w, h);
-            let data = wide(s);
-            DrawTextW(
-                self.dc,
-                data.as_ptr(),
-                (data.len() - 1) as i32,
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            SelectObject(self.dc, old);
-        }
+    fn text(&self, x: i32, y: i32, w: i32, h: i32, text: &str, size: i32, color: u32, bold: bool) {
+        self.renderer.text(&self.rect(x, y, w, h), text, size as f32 * self.sy, color, bold);
     }
     fn toggle(&self, x: i32, y: i32, on: bool) {
         let c = if on { self.palette.text } else { 0x424b59 };
@@ -1799,10 +1704,10 @@ impl App {
         let palette = Palette::current(self.settings.fixed_blue);
         if palette != self.palette {
             self.palette = palette;
-            GDI.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                let mut old = std::mem::take(&mut *cache);
-                std::mem::swap(&mut cache.fonts, &mut old.fonts);
+            SURFACES.with(|surfaces| {
+                for renderer in surfaces.borrow().iter().flatten() {
+                    renderer.clear_palette();
+                }
             });
             self.repaint();
             unsafe {
@@ -1813,7 +1718,7 @@ impl App {
         }
     }
 }
-impl Canvas {
+impl Canvas<'_> {
     fn panel(&self, app: &App, area: Area, active: bool, enabled: bool) {
         let Area(x, y, w, h) = area;
         let hover = enabled && app.hovered == Some(area);
@@ -1842,16 +1747,14 @@ impl Canvas {
             y + inset,
             w - 2 * inset,
             h - 2 * inset,
-            14,
+            20,
             mix(face, mix(CARD, self.palette.base, 1, 3), phase, 6),
             mix(edge, self.palette.text, phase, 6),
         );
         if active {
-            let width = w - 26;
-            for (i, color) in self.palette.bands.into_iter().enumerate() {
-                let start = i as i32 * width / 16;
-                let end = (i as i32 + 1) * width / 16;
-                self.fill(x + 13 + start, y + h - 6 - inset, end - start, 2, color);
+            let rail = self.rect(x + 13, y + h - 6 - inset, w - 26, 2);
+            if let Some(brush) = self.renderer.gradient(&rail, self.palette.bands[0], self.palette.bands[15]) {
+                self.renderer.fill_gradient(&rail, &brush);
             }
         }
     }
@@ -1906,6 +1809,7 @@ impl Canvas {
         const HEIGHTS: [i32; BARS] = wave_heights();
         let Area(x, y, w, h) = area;
         let cursor = cursor.map(|value| value - x);
+        let gradient = self.renderer.gradient(&self.rect(x, y, w, h), self.palette.bands[0], self.palette.bands[15]);
         for (i, height) in HEIGHTS.into_iter().enumerate() {
             let left = i as i32 * w / BARS as i32;
             let right = (i as i32 + 1) * w / BARS as i32;
@@ -1937,17 +1841,11 @@ impl Canvas {
                     mix(CARD, self.palette.base, 1, 4),
                 );
             }
-            self.fill(
-                x + left,
-                top,
-                width,
-                bar,
-                if hover {
-                    mix(color, 0xc1e6ff, 1, 3)
-                } else {
-                    color
-                },
-            );
+            if let Some(brush) = gradient.as_ref().filter(|_| lit && !red_zone && !hover) {
+                self.renderer.fill_gradient(&self.rect(x + left, top, width, bar), brush);
+            } else {
+                self.fill(x + left, top, width, bar, if hover { mix(color, 0xc1e6ff, 1, 3) } else { color });
+            }
             if lit && bar >= 8 {
                 self.fill(x + left, top, width, 2, mix(color, 0xe0f4ff, 1, 3));
             }
@@ -1972,7 +1870,6 @@ const fn wave_heights() -> [i32; 96] {
 }
 
 fn draw_main(c: &Canvas, a: &App) {
-    c.fill(0, 0, W, H, BG);
     c.rounded(
         28,
         20,
@@ -2298,7 +2195,6 @@ fn master_label(level: u32) -> String {
     }
 }
 fn draw_overlay(c: &Canvas, a: &App) {
-    c.fill(0, 0, OVERLAY_W, OVERLAY_H, BG);
     c.rounded(
         0,
         0,
@@ -2353,43 +2249,8 @@ fn draw_overlay(c: &Canvas, a: &App) {
     );
 }
 
-struct Surface {
-    dc: HDC,
-    bitmap: HBITMAP,
-    prior: HGDIOBJ,
-    size: (i32, i32),
-}
-impl Surface {
-    unsafe fn create(dc: HDC, w: i32, h: i32) -> Option<Self> {
-        let mem = CreateCompatibleDC(dc);
-        if mem.is_null() {
-            return None;
-        }
-        let bitmap = CreateCompatibleBitmap(dc, w, h);
-        if bitmap.is_null() {
-            DeleteDC(mem);
-            return None;
-        }
-        let prior = SelectObject(mem, bitmap);
-        Some(Self {
-            dc: mem,
-            bitmap,
-            prior,
-            size: (w, h),
-        })
-    }
-}
-impl Drop for Surface {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.prior);
-            DeleteObject(self.bitmap);
-            DeleteDC(self.dc);
-        }
-    }
-}
 thread_local! {
-    static SURFACES: RefCell<[Option<Surface>;2]> = const { RefCell::new([None,None]) };
+    static SURFACES: RefCell<[Option<Renderer>; 2]> = const { RefCell::new([None, None]) };
 }
 fn viewport(width: i32, height: i32) -> (f32, i32, i32) {
     let scale = (width as f32 / W as f32)
@@ -2404,95 +2265,36 @@ fn viewport(width: i32, height: i32) -> (f32, i32, i32) {
 unsafe fn paint(window: HWND, a: Option<&App>, overlay: bool) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(window, &mut ps);
-    if !dc.is_null() && IsWindowVisible(window) != 0 && IsIconic(window) == 0 {
+    if let Some(app) = a.filter(|_| !dc.is_null() && IsWindowVisible(window) != 0 && IsIconic(window) == 0) {
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(window, &mut r);
-        let w = r.right.max(1);
-        let h = r.bottom.max(1);
-        SURFACES.with(|buffers| {
-            let mut buffers = buffers.borrow_mut();
-            let buffer = &mut buffers[usize::from(overlay)];
-            let fresh = buffer.as_ref().is_none_or(|s| s.size != (w, h));
-            if fresh {
-                *buffer = Surface::create(dc, w, h);
-            }
-            let draw_dc = buffer.as_ref().map_or(dc, |surface| surface.dc);
+        if r.right > 0 && r.bottom > 0 {
+            let size = (r.right as u32, r.bottom as u32);
             let (sx, sy, ox, oy) = if overlay {
-                (
-                    w as f32 / OVERLAY_W as f32,
-                    h as f32 / OVERLAY_H as f32,
-                    0,
-                    0,
-                )
+                (r.right as f32 / OVERLAY_W as f32, r.bottom as f32 / OVERLAY_H as f32, 0, 0)
             } else {
-                let (scale, ox, oy) = viewport(w, h);
+                let (scale, ox, oy) = viewport(r.right, r.bottom);
                 (scale, scale, ox, oy)
             };
-            let c = Canvas {
-                palette: a.map_or_else(|| Palette::current(true), |app| app.palette),
-                dc: draw_dc,
-                sx,
-                sy,
-                ox,
-                oy,
-            };
-            let dirty = ps.rcPaint;
-            if let Some(a) = a {
-                if !fresh {
-                    IntersectClipRect(draw_dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
-                }
-                if overlay {
-                    draw_overlay(&c, a);
-                } else {
-                    let wave = c.rect(WAVE.0, WAVE.1, WAVE.2, WAVE.3);
-                    if !fresh
-                        && !a.settings_page
-                        && dirty.left >= wave.left
-                        && dirty.top >= wave.top
-                        && dirty.right <= wave.right + 1
-                        && dirty.bottom <= wave.bottom + 1
-                    {
-                        c.fill(WAVE.0, WAVE.1, WAVE.2, WAVE.3, CARD);
-                        c.master_waveform(
-                            WAVE,
-                            a.profile_restore
-                                .map_or(if a.a1_known { a.volume } else { 0 }, |pair| pair[0]),
-                            a.muted,
-                            a.cursor_wave
-                                .filter(|_| a.dragging.or(a.hovered) == Some(WAVE)),
-                            a.primary_boost(),
-                        );
-                    } else {
-                        let brush = GDI.with(|g| {
-                            *g.borrow_mut()
-                                .brushes
-                                .entry(BG)
-                                .or_insert_with(|| CreateSolidBrush(rgb(BG)))
-                        });
-                        FillRect(draw_dc, &r, brush);
-                        draw_main(&c, a);
+            SURFACES.with(|surfaces| {
+                let Ok(mut surfaces) = surfaces.try_borrow_mut() else { return; };
+                let slot = &mut surfaces[usize::from(overlay)];
+                // A lost target invalidates all its brushes. Retry once with a fresh target.
+                for _ in 0..2 {
+                    if slot.is_none() {
+                        *slot = Renderer::new(RenderHwnd(window), size, overlay).ok();
                     }
+                    let Some(renderer) = slot.as_mut() else { break; };
+                    if renderer.prepare(RenderHdc(dc), size).is_ok() {
+                        let canvas = Canvas { renderer, palette: app.palette, sx, sy, ox, oy };
+                        renderer.begin(BG);
+                        if overlay { draw_overlay(&canvas, app); } else { draw_main(&canvas, app); }
+                        if renderer.end().is_ok() { break; }
+                    }
+                    *slot = None;
                 }
-                if !fresh {
-                    SelectClipRgn(draw_dc, null_mut());
-                }
-            } else if fresh {
-                c.fill(0, 0, W, H, BG);
-            }
-            if let Some(surface) = buffer {
-                BitBlt(
-                    dc,
-                    dirty.left,
-                    dirty.top,
-                    dirty.right - dirty.left,
-                    dirty.bottom - dirty.top,
-                    surface.dc,
-                    dirty.left,
-                    dirty.top,
-                    SRCCOPY,
-                );
-            }
-        });
+            });
+        }
     }
     EndPaint(window, &ps);
 }
@@ -2574,11 +2376,7 @@ unsafe extern "system" fn wndproc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         return 0;
     }
     if msg == WM_DPICHANGED {
-        GDI.with(|g| {
-            g.borrow_mut().fonts.drain().for_each(|(_, f)| {
-                DeleteObject(f);
-            })
-        });
+        SURFACES.with(|surfaces| surfaces.borrow_mut()[0].take());
         let r = &*(l as *const RECT);
         SetWindowPos(
             window,
